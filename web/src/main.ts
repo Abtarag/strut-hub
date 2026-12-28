@@ -5,13 +5,15 @@ import {
   SAMPLE_MODELS,
   TUBE_PRESETS,
 } from './presets';
-import type { FrameParams, MeshPrepParams, PreparedGraph, SolvedFrame } from './types';
+import type { ConnectorSpec, FrameParams, MeshPrepParams, PreparedGraph, SolvedFrame } from './types';
 import { WasmWorkerPool } from './workers/workerPool';
 import { AssemblyViewport } from './viewport/AssemblyViewport';
 import { ConnectorViewport } from './viewport/ConnectorViewport';
 import {
   buildCutListCsv,
+  downloadNested3mfExport,
   downloadProjectZip,
+  downloadSinglePart3mf,
   downloadStl,
   openPrintableGuide,
   triggerDownload,
@@ -33,6 +35,7 @@ class StrutHubApp {
 
   private stlCache = new Map<string, Uint8Array>();
   private currentInspectorStl: Uint8Array | null = null;
+  private currentInspectorName = 'C1 (3-way)';
   private currentInspectorFilename = 'C1.stl';
   private showingFitGauge = false;
   private inspectorGenToken = 0;
@@ -47,7 +50,21 @@ class StrutHubApp {
     this.updateEngineBadge(this.pool.getBackend());
     this.mountViewports();
     this.bindEvents();
+    this.registerPwaWorker();
     void this.loadSample('geodesic_dome');
+  }
+
+  private registerPwaWorker(): void {
+    if (
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      (location.protocol === 'https:' || location.hostname === 'localhost') &&
+      !location.hostname.endsWith('scf.usercontent.goog')
+    ) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {
+        // Non-fatal in restricted environments
+      });
+    }
   }
 
   private updateEngineBadge(backend: string): void {
@@ -56,10 +73,9 @@ class StrutHubApp {
     if (backend === 'js-csp') {
       tag.textContent = 'Rust JS (CSP)';
       tag.title = 'Host preview CSP disables WebAssembly; automatically running wasm2js pure-JS Rust core.';
-    } else if (backend === 'wasm-main') {
-      tag.textContent = 'Rust WASM';
     } else {
       tag.textContent = 'Rust WASM';
+      tag.title = 'Running native compiled Rust WebAssembly core locally in your browser.';
     }
   }
 
@@ -89,7 +105,7 @@ class StrutHubApp {
           <div class="divider-v"></div>
           <div class="file-controls">
             <input type="file" id="file-input" accept=".stl,.obj" hidden />
-            <button id="btn-upload" class="btn">Upload STL / OBJ</button>
+            <button id="btn-upload" class="btn">Upload STL/OBJ</button>
             <select id="sample-select" class="select-compact" aria-label="Sample 3D Models">
               ${sampleOptions}
             </select>
@@ -99,16 +115,17 @@ class StrutHubApp {
         <div class="metrics-strip" id="metrics-strip">
           <div class="metric-item"><span class="lbl">Hubs</span><span class="val" id="m-hubs">—</span></div>
           <div class="metric-item"><span class="lbl">Struts</span><span class="val" id="m-struts">—</span></div>
-          <div class="metric-item"><span class="lbl">Total Pipe</span><span class="val" id="m-length">—</span></div>
+          <div class="metric-item"><span class="lbl">Pipe</span><span class="val" id="m-length">—</span></div>
           <div class="metric-item"><span class="lbl">Stock</span><span class="val" id="m-stock">—</span></div>
           <span class="pill pill-ok" id="m-status">Ready</span>
         </div>
 
         <div class="header-actions">
-          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-socket tolerance test strip">Fit-Test Strip</button>
-          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock diagram">Print Guide</button>
+          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-socket tolerance test strip (with matching crush ribs)">Fit-Test Strip</button>
+          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock diagram">Guide</button>
           <button id="btn-export-csv" class="btn">CSV</button>
-          <button id="btn-export-zip" class="btn btn-primary">Export All STLs (.zip)</button>
+          <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto printer-bed 3MF plates">3MF Plates</button>
+          <button id="btn-export-zip" class="btn btn-primary">Export ZIP</button>
         </div>
       </header>
 
@@ -179,6 +196,25 @@ class StrutHubApp {
 
             <div class="field field-grid">
               <div>
+                <label for="in-ribs">Internal Crush Ribs</label>
+                <select id="in-ribs" class="input-select">
+                  <option value="0">Off (Smooth Bore)</option>
+                  <option value="4" selected>4 Ribs (Recommended)</option>
+                  <option value="6">6 Ribs (Heavy Grip)</option>
+                  <option value="8">8 Ribs (Fine)</option>
+                </select>
+              </div>
+              <div>
+                <label for="in-rib-h">Rib Height (mm)</label>
+                <input id="in-rib-h" class="input-num" type="number" step="0.05" min="0.15" max="0.85" value="0.35" />
+              </div>
+            </div>
+            <div class="hint-text" style="margin:-6px 0 10px;">
+              Tapered internal ribs grip at OD + Clearance while bore walls relieve outward to prevent socket cracking.
+            </div>
+
+            <div class="field field-grid">
+              <div>
                 <label for="in-wall">Socket Wall (mm)</label>
                 <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
               </div>
@@ -199,9 +235,23 @@ class StrutHubApp {
               </div>
             </div>
 
+            <div class="field">
+              <label for="in-quality" style="display:block;margin-bottom:4px;">3D Print Mesh Resolution</label>
+              <select id="in-quality" class="input-select">
+                <option value="0" selected>Auto (Balanced Print Quality)</option>
+                <option value="0.65">Fast Draft (0.65 mm pitch)</option>
+                <option value="0.45">Standard Print (0.45 mm pitch)</option>
+                <option value="0.35">Fine Detail (0.35 mm pitch)</option>
+              </select>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="in-template-mode" type="checkbox" />
+              <span>Symmetric Template Mode <span class="pill pill-info" id="sym-savings-pill" style="margin-left:4px;">—</span></span>
+            </label>
             <label class="checkbox-row">
               <input id="in-labels" type="checkbox" checked />
-              <span>Debossed Labels (<code>C#-1</code> on branch 1, <code>2, 3…</code>)</span>
+              <span>Debossed Labels (<code>C#-1</code> / <code>T#-1</code>, <code>2, 3…</code>)</span>
             </label>
             <label class="checkbox-row">
               <input id="in-b1ring" type="checkbox" checked />
@@ -267,7 +317,7 @@ class StrutHubApp {
 
           <div class="viewport-overlay-bottom">
             <div class="viewport-hint">
-              Click any <strong>hub</strong> to inspect its real 3D-printable STL &amp; engraved labels, or click any <strong>strut</strong> to highlight its cut length.
+              Click any <strong>hub</strong> to inspect its real 3D-printable STL (with internal crush ribs &amp; engravings), or click any <strong>strut</strong> for its cut length.
             </div>
           </div>
         </section>
@@ -296,16 +346,19 @@ class StrutHubApp {
             </div>
 
             <div class="connector-selector-bar">
-              <div style="display:flex;align-items:center;gap:6px;">
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;">
                 <button class="btn btn-sm" id="btn-prev-conn" aria-label="Previous connector">◀</button>
-                <select id="connector-select" class="select-compact" style="height:27px;font-family:var(--font-mono);font-weight:600;"></select>
+                <select id="connector-select" class="select-compact" style="height:27px;max-width:138px;font-family:var(--font-mono);font-weight:600;"></select>
                 <button class="btn btn-sm" id="btn-next-conn" aria-label="Next connector">▶</button>
               </div>
-              <button class="btn btn-sm btn-primary" id="btn-download-single-stl">Download STL</button>
+              <div style="display:flex;gap:5px;">
+                <button class="btn btn-sm" id="btn-download-single-3mf" title="Download single part as .3MF (millimeters + named)">3MF</button>
+                <button class="btn btn-sm btn-primary" id="btn-download-single-stl">STL</button>
+              </div>
             </div>
 
             <div class="connector-stats-grid" id="connector-stats">
-              <div class="stat-box"><div class="k">Branches</div><div class="v" id="cs-deg">—</div></div>
+              <div class="stat-box"><div class="k">Symmetry</div><div class="v" id="cs-sym">—</div></div>
               <div class="stat-box"><div class="k">Min Angle</div><div class="v" id="cs-ang">—</div></div>
               <div class="stat-box"><div class="k">Print Box</div><div class="v" id="cs-box">—</div></div>
             </div>
@@ -325,6 +378,24 @@ class StrutHubApp {
                 </thead>
                 <tbody id="branch-tbody"></tbody>
               </table>
+
+              <div id="template-groups-wrap" style="margin-top:14px;">
+                <div class="section-header" style="margin-bottom:6px;">
+                  <h3 class="section-title">SO(3) Congruent Templates</h3>
+                  <span class="section-meta" id="templates-meta">—</span>
+                </div>
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Template</th>
+                      <th>Way</th>
+                      <th>Qty</th>
+                      <th>Instances</th>
+                    </tr>
+                  </thead>
+                  <tbody id="templates-tbody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -388,8 +459,8 @@ class StrutHubApp {
 
       <div class="modal-backdrop" id="export-modal">
         <div class="modal-box">
-          <h3 style="margin:0;font-size:15px;" id="export-modal-title">Generating All Connector STLs…</h3>
-          <div class="hint-text" id="export-modal-sub">Running smoothly filleted Rust SDF mesher across Web Workers</div>
+          <h3 style="margin:0;font-size:15px;" id="export-modal-title">Generating All Connector Solids…</h3>
+          <div class="hint-text" id="export-modal-sub">Meshing smoothly filleted, crush-ribbed hubs via Rust SDF engine</div>
           <div class="progress-track"><div class="progress-fill" id="export-progress-fill"></div></div>
           <div class="mono" style="font-size:11.5px;color:var(--ink-secondary);" id="export-progress-txt">0 / 0</div>
         </div>
@@ -409,7 +480,6 @@ class StrutHubApp {
   }
 
   private bindEvents(): void {
-    // Upload & Sample selector
     const fileInput = document.getElementById('file-input') as HTMLInputElement;
     document.getElementById('btn-upload')!.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', async () => {
@@ -510,6 +580,36 @@ class StrutHubApp {
       this.scheduleSolve();
     });
 
+    // Crush Ribs controls
+    const inRibs = document.getElementById('in-ribs') as HTMLSelectElement;
+    const inRibH = document.getElementById('in-rib-h') as HTMLInputElement;
+    inRibs.addEventListener('change', () => {
+      this.frameParams.crush_rib_count = parseInt(inRibs.value, 10) || 0;
+      inRibH.disabled = this.frameParams.crush_rib_count === 0;
+      this.scheduleSolve();
+    });
+    inRibH.addEventListener('input', () => {
+      const v = parseFloat(inRibH.value);
+      if (!Number.isFinite(v)) return;
+      this.frameParams.crush_rib_height_mm = v;
+      this.scheduleSolve();
+    });
+
+    // Quality / Voxel Resolution selector
+    const inQuality = document.getElementById('in-quality') as HTMLSelectElement;
+    inQuality.addEventListener('change', () => {
+      this.frameParams.voxel_size_mm = parseFloat(inQuality.value) || 0.0;
+      this.stlCache.clear();
+      void this.refreshConnectorPreview();
+    });
+
+    // Template Mode toggle (requires re-solving branch alignment & labels)
+    const inTemplate = document.getElementById('in-template-mode') as HTMLInputElement;
+    inTemplate.addEventListener('change', () => {
+      this.frameParams.template_mode = inTemplate.checked;
+      this.scheduleSolve();
+    });
+
     const bindNum = (id: string, key: keyof FrameParams, setCustomPreset = false) => {
       const el = document.getElementById(id) as HTMLInputElement;
       el.addEventListener('input', () => {
@@ -589,7 +689,6 @@ class StrutHubApp {
       this.selectConnector((this.selectedConnectorIdx + 1) % n);
     });
 
-    // Inspector wireframe & expand
     let wire = false;
     const btnWire = document.getElementById('btn-toggle-wire')!;
     btnWire.addEventListener('click', () => {
@@ -605,10 +704,22 @@ class StrutHubApp {
       btnExpand.textContent = isExp ? 'Close' : 'Expand';
     });
 
-    // Exports
+    // Single & Batch Exports
     document.getElementById('btn-download-single-stl')!.addEventListener('click', () => {
       if (this.currentInspectorStl) {
         downloadStl(this.currentInspectorStl, this.currentInspectorFilename);
+      }
+    });
+
+    document.getElementById('btn-download-single-3mf')!.addEventListener('click', () => {
+      if (this.currentInspectorStl) {
+        const mfName = this.currentInspectorFilename.replace(/\.stl$/i, '.3mf');
+        downloadSinglePart3mf(
+          this.currentInspectorName,
+          this.currentInspectorStl,
+          this.frameParams.printer_bed_mm,
+          mfName,
+        );
       }
     });
 
@@ -628,8 +739,12 @@ class StrutHubApp {
       openPrintableGuide(this.currentModelName, this.frame, this.frameParams);
     });
 
+    document.getElementById('btn-export-3mf')!.addEventListener('click', () => {
+      void this.exportBatch('3mf');
+    });
+
     document.getElementById('btn-export-zip')!.addEventListener('click', () => {
-      void this.exportAllZip();
+      void this.exportBatch('zip');
     });
   }
 
@@ -715,7 +830,6 @@ class StrutHubApp {
       document.getElementById('mesh-raw-meta')!.textContent =
         `${st.active_vertices}V / ${st.active_edges}E (raw ${st.raw_triangles}T)`;
 
-      // Guardrail: auto-suggest decimation if uploaded mesh is huge (>250 vertices)
       if (st.active_vertices > 250 && this.prepParams.target_triangles === 0) {
         this.prepParams.target_triangles = 180;
         const pct = Math.max(5, Math.min(95, Math.round((180 / Math.max(1, st.raw_triangles)) * 100)));
@@ -744,10 +858,11 @@ class StrutHubApp {
         this.selectedConnectorIdx,
         Math.max(0, this.frame.connectors.length - 1),
       );
-  
+
       this.assemblyView.updateFrame(this.graph, this.frame, this.frameParams, refitCamera);
       this.renderMetricsAndDiagnostics();
       this.renderConnectorSelect();
+      this.renderTemplateSummary();
       this.renderCutListAndStock();
       this.selectConnector(this.selectedConnectorIdx);
     } catch (err) {
@@ -763,12 +878,17 @@ class StrutHubApp {
   private renderMetricsAndDiagnostics(): void {
     if (!this.frame) return;
     const s = this.frame.summary;
-    document.getElementById('m-hubs')!.textContent = String(s.connector_count);
+    document.getElementById('m-hubs')!.textContent = this.frameParams.template_mode
+      ? `${s.unique_template_count}T/${s.connector_count}`
+      : String(s.connector_count);
     document.getElementById('m-struts')!.textContent = String(s.edge_count);
     document.getElementById('m-length')!.textContent = `${(s.total_cut_length_mm / 1000).toFixed(2)} m`;
     document.getElementById('m-stock')!.textContent = `${s.stock_pipes_needed} pcs`;
     document.getElementById('phys-dim-meta')!.textContent =
       `${s.physical_size_mm[0].toFixed(0)}×${s.physical_size_mm[1].toFixed(0)}×${s.physical_size_mm[2].toFixed(0)} mm`;
+
+    document.getElementById('sym-savings-pill')!.textContent =
+      `${s.unique_template_count} unique / ${s.connector_count}`;
 
     const pill = document.getElementById('m-status')!;
     if (s.error_count > 0) {
@@ -786,7 +906,7 @@ class StrutHubApp {
     document.getElementById('diag-count')!.textContent = `${this.frame.diagnostics.length} notes`;
     if (this.frame.diagnostics.length === 0) {
       diagList.innerHTML = `<div class="diag-item" style="background:var(--ok-soft);border-color:#bfe3cd;color:var(--ok);">
-        All ${s.connector_count} connectors and ${s.edge_count} struts pass clearance, angle (min ${s.min_branch_angle_deg}°), and printer bed checks.
+        All ${s.connector_count} connectors (${s.unique_template_count} unique SO(3) templates) and ${s.edge_count} struts pass clearance, angle (min ${s.min_branch_angle_deg}°), and bed checks.
       </div>`;
     } else {
       diagList.innerHTML = this.frame.diagnostics
@@ -816,10 +936,41 @@ class StrutHubApp {
     sel.innerHTML = this.frame.connectors
       .map((c) => {
         const flag = c.status === 'error' ? ' [!]' : c.status === 'warn' ? ' [~]' : '';
-        return `<option value="${c.index}">${c.id} (${c.branches.length}-way)${flag}</option>`;
+        const lbl = this.frameParams.template_mode
+          ? `${c.id} [${c.template_id}] (${c.branches.length}w)${flag}`
+          : `${c.id} (${c.branches.length}-way)${flag}`;
+        return `<option value="${c.index}">${lbl}</option>`;
       })
       .join('');
     sel.value = String(this.selectedConnectorIdx);
+  }
+
+  private renderTemplateSummary(): void {
+    if (!this.frame) return;
+    const groups = this.frame.template_groups;
+    document.getElementById('templates-meta')!.textContent =
+      `${groups.length} unique of ${this.frame.connectors.length}`;
+    const tbody = document.getElementById('templates-tbody')!;
+    tbody.innerHTML = groups
+      .map((g) => {
+        const chirBadge = g.chirality !== 'achiral' ? ` <span class="pill pill-warn">${g.chirality}</span>` : '';
+        const members =
+          g.member_ids.slice(0, 5).join(', ') +
+          (g.member_ids.length > 5 ? ` +${g.member_ids.length - 5}` : '');
+        return `<tr class="clickable" data-conn-idx="${g.canonical_connector_idx}">
+          <td class="mono"><strong>${g.template_id}</strong>${chirBadge}</td>
+          <td class="mono">${g.degree}w</td>
+          <td class="mono"><strong>&times;${g.count}</strong></td>
+          <td class="mono" style="font-size:10.5px;color:var(--ink-secondary);">${members}</td>
+        </tr>`;
+      })
+      .join('');
+
+    tbody.querySelectorAll<HTMLElement>('[data-conn-idx]').forEach((row) => {
+      row.addEventListener('click', () => {
+        this.selectConnector(parseInt(row.dataset.connIdx!, 10));
+      });
+    });
   }
 
   private selectConnector(idx: number): void {
@@ -832,7 +983,7 @@ class StrutHubApp {
     this.assemblyView.setSelection(idx, null);
 
     const conn = this.frame.connectors[idx];
-    document.getElementById('cs-deg')!.textContent = `${conn.branches.length}-way`;
+    document.getElementById('cs-sym')!.textContent = `${conn.template_id} ×${conn.template_count}`;
     document.getElementById('cs-ang')!.textContent = `${conn.min_angle_deg.toFixed(1)}°`;
     document.getElementById('cs-box')!.textContent = `~${conn.approx_span_mm.toFixed(0)} mm`;
 
@@ -863,10 +1014,13 @@ class StrutHubApp {
     const edge = this.frame.edges[edgeIdx];
     this.assemblyView.setSelection(edge.from_connector_idx, edgeIdx);
 
-    // Highlight in cut list table if visible
     document.querySelectorAll<HTMLElement>('#edges-tbody tr').forEach((tr) => {
       tr.classList.toggle('selected', parseInt(tr.dataset.edgeIdx ?? '-1', 10) === edgeIdx);
     });
+  }
+
+  private cacheKeyFor(conn: ConnectorSpec): string {
+    return this.frameParams.template_mode ? conn.template_id : conn.id;
   }
 
   private async refreshConnectorPreview(): Promise<void> {
@@ -877,26 +1031,37 @@ class StrutHubApp {
     }
 
     const conn = this.frame.connectors[this.selectedConnectorIdx];
+    // In Template Mode, mesh the canonical representative so every member shares the exact same cached STL
+    const meshTarget = this.frameParams.template_mode
+      ? this.frame.connectors.find((c) => c.template_id === conn.template_id && c.is_template_canonical) ?? conn
+      : conn;
+    const key = this.cacheKeyFor(meshTarget);
     const token = ++this.inspectorGenToken;
     const loading = document.getElementById('inspector-loading')!;
     const badge = document.getElementById('inspector-stl-badge')!;
 
-    let stl = this.stlCache.get(conn.id);
+    let stl = this.stlCache.get(key);
+    const qtySuffix = this.frameParams.template_mode ? `_x${meshTarget.template_count}` : '';
+    const displayName = `${meshTarget.print_id} (${meshTarget.branches.length}-way)`;
+    const fileName = `${meshTarget.print_id}_${meshTarget.branches.length}way${qtySuffix}.stl`;
+
     if (!stl) {
       loading.classList.add('visible');
-      badge.textContent = `${conn.id} · Meshing SDF…`;
+      badge.textContent = `${meshTarget.print_id} · Meshing SDF…`;
       const t0 = performance.now();
       try {
-        stl = await this.pool.generateConnectorStl(conn, this.frameParams);
+        stl = await this.pool.generateConnectorStl(meshTarget, this.frameParams);
         if (token !== this.inspectorGenToken) return;
-        this.stlCache.set(conn.id, stl);
+        this.stlCache.set(key, stl);
         const dt = Math.round(performance.now() - t0);
         const info = this.connectorView.loadBinaryStl(stl);
         this.currentInspectorStl = stl;
-        this.currentInspectorFilename = `${conn.id}_${conn.branches.length}way.stl`;
-        badge.textContent = `${conn.id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris (${dt} ms)`;
+        this.currentInspectorName = displayName;
+        this.currentInspectorFilename = fileName;
+        badge.textContent = `${meshTarget.print_id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris (${dt} ms)`;
       } catch (err) {
-        badge.textContent = `${conn.id} · Error`;
+        badge.textContent = `${meshTarget.print_id} · Error`;
+        this.renderErrorBanner(String(err));
         console.error(err);
       } finally {
         if (token === this.inspectorGenToken) {
@@ -906,8 +1071,9 @@ class StrutHubApp {
     } else {
       const info = this.connectorView.loadBinaryStl(stl);
       this.currentInspectorStl = stl;
-      this.currentInspectorFilename = `${conn.id}_${conn.branches.length}way.stl`;
-      badge.textContent = `${conn.id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris`;
+      this.currentInspectorName = displayName;
+      this.currentInspectorFilename = fileName;
+      badge.textContent = `${meshTarget.print_id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris`;
     }
   }
 
@@ -925,8 +1091,11 @@ class StrutHubApp {
       if (token !== this.inspectorGenToken) return;
       const info = this.connectorView.loadBinaryStl(stl);
       this.currentInspectorStl = stl;
+      this.currentInspectorName = `Fit-Test Strip (${this.frameParams.pipe_od_mm}mm)`;
       this.currentInspectorFilename = `fit_test_gauge_${this.frameParams.pipe_od_mm}mm.stl`;
-      badge.textContent = `Fit-Test Strip (-0.1 to +0.45 mm) · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm`;
+      const ribTag =
+        this.frameParams.crush_rib_count > 0 ? ` · ${this.frameParams.crush_rib_count} ribs` : '';
+      badge.textContent = `Fit-Test Strip${ribTag} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm`;
     } catch (err) {
       badge.textContent = 'Fit-Test Strip · Error';
       this.renderErrorBanner(String(err));
@@ -941,7 +1110,6 @@ class StrutHubApp {
   private renderCutListAndStock(): void {
     if (!this.frame) return;
 
-    // Cut Groups
     document.getElementById('groups-meta')!.textContent = `${this.frame.cut_groups.length} lengths`;
     document.getElementById('groups-tbody')!.innerHTML = this.frame.cut_groups
       .map(
@@ -954,16 +1122,21 @@ class StrutHubApp {
       )
       .join('');
 
-    // Individual Edges
     const edgesTbody = document.getElementById('edges-tbody')!;
     edgesTbody.innerHTML = this.frame.edges
       .map((e) => {
         const pillCls =
           e.status === 'error' ? 'pill-err' : e.status === 'warn' ? 'pill-warn' : 'pill-ok';
+        const fromStr = this.frameParams.template_mode
+          ? `${e.from_connector_id}(${e.from_print_id}).${e.from_branch}`
+          : `${e.from_connector_id}.${e.from_branch}`;
+        const toStr = this.frameParams.template_mode
+          ? `${e.to_connector_id}(${e.to_print_id}).${e.to_branch}`
+          : `${e.to_connector_id}.${e.to_branch}`;
         return `<tr class="clickable" data-edge-idx="${e.index}">
           <td class="mono"><strong>${e.id}</strong></td>
           <td class="mono"><strong>${e.cut_length_mm.toFixed(1)}</strong></td>
-          <td class="mono">${e.from_connector_id}.${e.from_branch} &harr; ${e.to_connector_id}.${e.to_branch}</td>
+          <td class="mono">${fromStr} &harr; ${toStr}</td>
           <td><span class="pill ${pillCls}">${e.status === 'ok' ? e.cut_group : e.status.toUpperCase()}</span></td>
         </tr>`;
       })
@@ -975,7 +1148,6 @@ class StrutHubApp {
       });
     });
 
-    // 1D Stock Pipe Plan
     document.getElementById('stock-meta')!.textContent =
       `${this.frame.stock_plan.length} pipes · ${(this.frame.summary.total_waste_mm / 1000).toFixed(2)} m scrap`;
     const stockList = document.getElementById('stock-list')!;
@@ -1007,41 +1179,71 @@ class StrutHubApp {
     });
   }
 
-  private async exportAllZip(): Promise<void> {
+  private async exportBatch(mode: 'zip' | '3mf'): Promise<void> {
     if (!this.frame) return;
     const modal = document.getElementById('export-modal')!;
+    const title = document.getElementById('export-modal-title')!;
+    const sub = document.getElementById('export-modal-sub')!;
     const fill = document.getElementById('export-progress-fill')!;
     const txt = document.getElementById('export-progress-txt')!;
+
+    title.textContent =
+      mode === '3mf'
+        ? `Auto-Nesting 3MF Plates (${this.frameParams.printer_bed_mm} mm bed)…`
+        : 'Building Fabrication Package (.zip)…';
+    sub.textContent = this.frameParams.template_mode
+      ? `Meshing ${this.frame.template_groups.length} unique SO(3) templates (instancing ${this.frame.connectors.length} hubs)`
+      : `Meshing ${this.frame.connectors.length} unique labeled hubs via Rust SDF engine`;
     modal.classList.add('visible');
 
     try {
-      const total = this.frame.connectors.length + 1;
+      const targets: ConnectorSpec[] = this.frameParams.template_mode
+        ? this.frame.template_groups.map((g) => this.frame!.connectors[g.canonical_connector_idx])
+        : this.frame.connectors;
+
+      const needGauge = mode === 'zip';
+      const total = targets.length + (needGauge ? 1 : 0);
       let completed = 0;
-      const updateBar = () => {
-        const pct = Math.round((completed / total) * 100);
+
+      const updateBar = (stageNote?: string) => {
+        const pct = Math.round((completed / Math.max(1, total)) * 100);
         fill.style.width = `${pct}%`;
-        txt.textContent = `${completed} / ${total} parts meshed (${pct}%)`;
+        txt.textContent = stageNote ?? `${completed} / ${total} parts meshed (${pct}%)`;
       };
+
+      const missing = targets.filter((c) => !this.stlCache.has(this.cacheKeyFor(c)));
+      completed = targets.length - missing.length;
       updateBar();
 
-      // Generate any connectors not already cached in parallel across the Web Worker pool
-      const missing = this.frame.connectors.filter((c) => !this.stlCache.has(c.id));
-      completed = this.frame.connectors.length - missing.length;
-      updateBar();
+      await Promise.all(
+        missing.map(async (c) => {
+          const stl = await this.pool.generateConnectorStl(c, this.frameParams);
+          this.stlCache.set(this.cacheKeyFor(c), stl);
+          completed++;
+          updateBar();
+        }),
+      );
 
-      const fresh = await this.pool.generateAllConnectors(missing, this.frameParams, () => {
+      let gauge: Uint8Array | undefined;
+      if (needGauge) {
+        gauge = await this.pool.generateFitGaugeStl(this.frameParams);
         completed++;
-        updateBar();
-      });
-      for (const [k, v] of fresh) {
-        this.stlCache.set(k, v);
+        updateBar('Auto-nesting 3MF build plates & compressing ZIP…');
+      } else {
+        updateBar('Auto-nesting 3MF build plates…');
       }
 
-      const gauge = await this.pool.generateFitGaugeStl(this.frameParams);
-      completed++;
-      updateBar();
+      // Let progress text paint before synchronous zip packing
+      await new Promise((r) => setTimeout(r, 20));
 
-      downloadProjectZip(this.currentModelName, this.frame, this.frameParams, this.stlCache, gauge);
+      if (mode === '3mf') {
+        downloadNested3mfExport(this.currentModelName, this.frame, this.frameParams, this.stlCache);
+      } else {
+        downloadProjectZip(this.currentModelName, this.frame, this.frameParams, this.stlCache, gauge);
+      }
+    } catch (err) {
+      this.renderErrorBanner(String(err));
+      console.error('Export failed:', err);
     } finally {
       setTimeout(() => modal.classList.remove('visible'), 350);
     }

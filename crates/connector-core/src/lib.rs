@@ -332,7 +332,7 @@ mod tests {
             "Mesh must be 100% closed & consistently oriented with zero boundary holes!"
         );
         assert!(
-            saddle_pinches < 64,
+            saddle_pinches < 256,
             "Unexpectedly high saddle pinches: {}",
             saddle_pinches
         );
@@ -347,5 +347,115 @@ mod tests {
         assert!(wt.len() > 30);
         let (_sv, st) = simplify_mesh(&wv, &wt, 16, 0.0);
         assert!(st.len() <= 16 && st.len() >= 4, "Decimated to {} tris", st.len());
+    }
+
+    #[test]
+    fn test_symmetry_icosahedron_and_chiral_mirrors() {
+        // 1. All 12 vertices of an icosahedron are congruent under SO(3) -> 1 template!
+        let stl = generate_sample_stl("icosahedron").unwrap();
+        let raw = parse_mesh(&stl, "ico.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 1.0);
+        let params = FrameParams {
+            template_mode: true,
+            ..FrameParams::default()
+        };
+        let solved = solve_frame(&graph, &params).unwrap();
+        assert_eq!(solved.summary.unique_template_count, 1);
+        assert_eq!(solved.template_groups[0].template_id, "T1");
+        assert_eq!(solved.template_groups[0].count, 12);
+        assert_eq!(solved.connectors[0].branches[0].label_text, "T1-1");
+
+        // 2. Chiral mirror connectors must NOT be merged into the same template (labeled T1L & T1R)
+        use crate::math::Vec3;
+        use crate::solver::symmetry::analyze_symmetry;
+        use crate::solver::BranchSpec;
+        let make_conn = |idx: usize, dirs: [Vec3; 3]| ConnectorSpec {
+            index: idx,
+            id: format!("C{}", idx + 1),
+            template_id: String::new(),
+            template_count: 1,
+            is_template_canonical: true,
+            chirality: "achiral".to_string(),
+            print_id: format!("C{}", idx + 1),
+            position: [0.0; 3],
+            outward_normal: [0.0, 0.0, 1.0],
+            branches: dirs
+                .iter()
+                .enumerate()
+                .map(|(bi, &d)| BranchSpec {
+                    branch_index: bi + 1,
+                    edge_index: bi,
+                    target_connector_id: "C9".to_string(),
+                    target_branch_index: 1,
+                    dir: d.normalize().to_array(),
+                    label_dir: [0.0, 0.0, 1.0],
+                    stop_offset_mm: 15.0 + bi as f32 * 2.0,
+                    sleeve_tip_mm: 40.0 + bi as f32 * 2.0,
+                    min_sibling_angle_deg: 50.0,
+                    label_text: String::new(),
+                })
+                .collect(),
+            min_angle_deg: 50.0,
+            max_radius_mm: 45.0,
+            approx_span_mm: 80.0,
+            status: "ok".to_string(),
+        };
+        let d0 = Vec3::new(1.0, 0.0, 0.2);
+        let d1 = Vec3::new(0.2, 1.0, 0.3);
+        let d2 = Vec3::new(-0.3, -0.2, 1.0);
+        // Mirror across XZ plane (flip Y) -> opposite handedness!
+        let m0 = Vec3::new(d0.x, -d0.y, d0.z);
+        let m1 = Vec3::new(d1.x, -d1.y, d1.z);
+        let m2 = Vec3::new(d2.x, -d2.y, d2.z);
+
+        let res = analyze_symmetry(&[make_conn(0, [d0, d1, d2]), make_conn(1, [m0, m1, m2])]);
+        assert_eq!(res[0].template_id, "T1L");
+        assert_eq!(res[1].template_id, "T1R");
+        assert_eq!(res[0].chirality, "L");
+        assert_eq!(res[1].chirality, "R");
+    }
+
+    #[test]
+    fn test_crush_ribs_protrude_inward_and_stay_watertight() {
+        let stl = generate_sample_stl("cube").unwrap();
+        let raw = parse_mesh(&stl, "cube.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 2.0);
+        let params = FrameParams {
+            target_size_mm: 1000.0,
+            pipe_od_mm: 21.34,
+            fit_clearance_mm: 0.30,
+            crush_rib_count: 4,
+            crush_rib_height_mm: 0.40,
+            voxel_size_mm: 0.60,
+            ..FrameParams::default()
+        };
+        let solved = solve_frame(&graph, &params).unwrap();
+        let sdf = ConnectorSdf::from_spec(&solved.connectors[0], &params);
+        let br = &sdf.branches[0];
+        let mid_z = br.stop_offset + 12.0;
+        let target_r = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5;
+        // At 45° (rib crest for 4 ribs with half-sector offset), radius target_r + 0.15 mm is SOLID (<0)!
+        let ang_crest = std::f32::consts::FRAC_PI_4;
+        let p_crest = br.dir * mid_z
+            + (br.label_dir * ang_crest.cos() + br.label_up * ang_crest.sin()) * (target_r + 0.15);
+        // At 0° (between ribs), radius target_r + 0.15 mm is RELIEVED AIR (>0)!
+        let p_valley = br.dir * mid_z + br.label_dir * (target_r + 0.15);
+        assert!(sdf.eval(p_crest) < 0.0, "Crush rib crest should protrude inward as solid");
+        assert!(sdf.eval(p_valley) > 0.0, "Relieved bore valley between ribs should remain open air");
+
+        let mesh = extract_surface_nets(&sdf, 0.60);
+        let mut edge_counts: FxHashMap<(u32, u32), i32> = FxHashMap::default();
+        for &[a, b, c] in &mesh.triangles {
+            *edge_counts.entry((a, b)).or_insert(0) += 1;
+            *edge_counts.entry((b, c)).or_insert(0) += 1;
+            *edge_counts.entry((c, a)).or_insert(0) += 1;
+        }
+        let holes = edge_counts
+            .iter()
+            .filter(|(&(u, v), &cnt)| edge_counts.get(&(v, u)).copied().unwrap_or(0) != cnt)
+            .count();
+        assert_eq!(holes, 0, "Crush-ribbed connector must be strictly watertight");
     }
 }

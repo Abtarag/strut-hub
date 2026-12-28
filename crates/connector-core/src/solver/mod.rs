@@ -1,5 +1,8 @@
+pub mod symmetry;
+
 use crate::math::{segment_segment_distance, Vec3};
 use crate::mesh::graph::PreparedGraph;
+use crate::solver::symmetry::analyze_symmetry;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -9,7 +12,7 @@ pub struct FrameParams {
     pub target_size_mm: f32,
     /// Outer diameter (mm) of the pipe or dowel stock.
     pub pipe_od_mm: f32,
-    /// Fit clearance (mm) added to pipe OD for the internal socket bore diameter.
+    /// Fit clearance (mm) added to pipe OD for the tightest internal socket bore diameter.
     pub fit_clearance_mm: f32,
     /// Sleeve wall thickness (mm) around each pipe bore.
     pub wall_thickness_mm: f32,
@@ -21,6 +24,15 @@ pub struct FrameParams {
     pub extra_clearance_mm: f32,
     /// Optional transverse bolt/screw hole diameter through sleeves (0 = disabled).
     pub fastener_hole_mm: f32,
+    /// Number of internal axial crush ribs per female socket (0 = disabled; typical 4 or 6).
+    #[serde(default)]
+    pub crush_rib_count: u8,
+    /// Radial protrusion height (mm) of each internal crush rib into the relieved bore (typical 0.30-0.45 mm).
+    #[serde(default = "default_crush_rib_height")]
+    pub crush_rib_height_mm: f32,
+    /// Use chiral-aware symmetric Template IDs (T1, T2L/T2R) instead of unique instance IDs (C1..CN).
+    #[serde(default)]
+    pub template_mode: bool,
     /// Add 3D-printable debossed connector/branch IDs on sleeves.
     pub enable_labels: bool,
     /// Add a subtle tactile ring near the mouth of Branch 1.
@@ -39,6 +51,10 @@ pub struct FrameParams {
     pub voxel_size_mm: f32,
 }
 
+fn default_crush_rib_height() -> f32 {
+    0.35
+}
+
 impl Default for FrameParams {
     fn default() -> Self {
         Self {
@@ -50,6 +66,9 @@ impl Default for FrameParams {
             fillet_radius_mm: 6.5,
             extra_clearance_mm: 1.0,
             fastener_hole_mm: 0.0,
+            crush_rib_count: 4,
+            crush_rib_height_mm: 0.35,
+            template_mode: false,
             enable_labels: true,
             enable_branch1_ring: true,
             enable_flat_base: true,
@@ -65,6 +84,7 @@ impl Default for FrameParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchSpec {
     /// 1-based branch number on this connector (1..=degree).
+    /// In Template Mode, this is aligned to the canonical template's port numbering!
     pub branch_index: usize,
     /// Edge index in `SolvedFrame.edges`.
     pub edge_index: usize,
@@ -82,7 +102,7 @@ pub struct BranchSpec {
     pub sleeve_tip_mm: f32,
     /// Minimum angle (degrees) between this branch and any sibling branch at this connector.
     pub min_sibling_angle_deg: f32,
-    /// Physical text engraved on this branch (e.g. "C3-1" for branch 1, "2" for branch 2).
+    /// Physical text engraved on this branch (e.g. "C3-1" or "T1-1" for branch 1; "2", "3"... for rest).
     pub label_text: String,
 }
 
@@ -90,8 +110,18 @@ pub struct BranchSpec {
 pub struct ConnectorSpec {
     /// 0-based index in `SolvedFrame.connectors`.
     pub index: usize,
-    /// Human-readable Connector ID ("C1", "C2", ...).
+    /// Human-readable Connector Instance ID ("C1", "C2", ...).
     pub id: String,
+    /// Chiral-aware symmetry template ID ("T1", "T2L", "T2R", ...).
+    pub template_id: String,
+    /// Number of congruent connectors sharing this exact `SO(3)` template.
+    pub template_count: usize,
+    /// True for the first canonical representative of this template group.
+    pub is_template_canonical: bool,
+    /// "achiral" | "L" | "R"
+    pub chirality: String,
+    /// Active print-file / engraved identifier (`id` in instance mode, `template_id` in template mode).
+    pub print_id: String,
     /// Physical 3D position in mm (Z-up, base at Z = 0).
     pub position: [f32; 3],
     /// Estimated outward mesh normal at this vertex.
@@ -109,14 +139,26 @@ pub struct ConnectorSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TemplateGroupSummary {
+    pub template_id: String,
+    pub chirality: String,
+    pub degree: usize,
+    pub count: usize,
+    pub canonical_connector_idx: usize,
+    pub member_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolvedEdge {
     pub index: usize,
     pub id: String, // "E1", "E2", ...
     pub from_connector_idx: usize,
     pub from_connector_id: String,
+    pub from_print_id: String,
     pub from_branch: usize,
     pub to_connector_idx: usize,
     pub to_connector_id: String,
+    pub to_print_id: String,
     pub to_branch: usize,
     /// Mathematical vertex-to-vertex length (mm).
     pub raw_length_mm: f32,
@@ -166,6 +208,7 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameSummary {
     pub connector_count: usize,
+    pub unique_template_count: usize,
     pub edge_count: usize,
     pub total_cut_length_mm: f32,
     pub stock_pipes_needed: usize,
@@ -182,6 +225,7 @@ pub struct FrameSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolvedFrame {
     pub connectors: Vec<ConnectorSpec>,
+    pub template_groups: Vec<TemplateGroupSummary>,
     pub edges: Vec<SolvedEdge>,
     pub cut_groups: Vec<CutGroup>,
     pub stock_plan: Vec<StockPipePlan>,
@@ -217,7 +261,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
     order.sort_by(|&a, &b| {
         let va = scaled_verts[a];
         let vb = scaled_verts[b];
-        // Quantize Z into 2mm bands so vertices on the same horizontal ring sort cleanly by angle
         let za = (va.z / 2.0).round() as i32;
         let zb = (vb.z / 2.0).round() as i32;
         za.cmp(&zb).then_with(|| {
@@ -238,7 +281,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         .map(|&i| raw_norms.get(i).copied().unwrap_or(Vec3::Z).normalize_or(Vec3::Z))
         .collect();
 
-    // Remap edges to canonical connector indices
     let mut mapped_edges: Vec<[usize; 2]> = graph
         .edges
         .iter()
@@ -250,7 +292,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         .collect();
     mapped_edges.sort_unstable();
 
-    // Build adjacency: connector_idx -> list of (edge_index, neighbor_connector_idx)
     let n_conn = positions.len();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_conn];
     for (ei, &[u, v]) in mapped_edges.iter().enumerate() {
@@ -258,17 +299,21 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         adj[v].push((ei, u));
     }
 
-    // 3. Female-socket clearance math
-    let bore_radius = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5;
+    // 3. Female-socket clearance math (account for relieved bore wall when crush ribs are enabled!)
+    let rib_relief = if params.crush_rib_count > 0 {
+        params.crush_rib_height_mm.clamp(0.1, 1.0)
+    } else {
+        0.0
+    };
+    let bore_radius = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + rib_relief;
     let outer_radius = bore_radius + params.wall_thickness_mm;
     let sep_wall = (params.wall_thickness_mm * 0.7).max(1.6);
     let effective_clear_radius = bore_radius + sep_wall * 0.5;
     let d_min = (outer_radius * 0.65).max(3.5);
     let extra_c = params.extra_clearance_mm.max(0.0);
 
-    // Pre-order branches canonically at each connector so we know every (connector, edge) -> branch_index (1-based)
     let mut branch_order_per_conn: Vec<Vec<(usize, usize, Vec3)>> = Vec::with_capacity(n_conn);
-    let mut edge_branch_lookup: Vec<(usize, usize)> = vec![(0, 0); mapped_edges.len()]; // (from_branch, to_branch)
+    let mut edge_branch_lookup: Vec<(usize, usize)> = vec![(0, 0); mapped_edges.len()];
 
     for ci in 0..n_conn {
         let pos = positions[ci];
@@ -280,7 +325,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             .map(|&(ei, nb)| (ei, nb, (positions[nb] - pos).normalize_or(Vec3::Z)))
             .collect();
 
-        // Sort deterministically: clockwise azimuth around outward normal, then Z elevation
         dirs.sort_by(|a, b| {
             let ang_a = a.2.dot(ref_b).atan2(a.2.dot(ref_t));
             let ang_b = b.2.dot(ref_b).atan2(b.2.dot(ref_t));
@@ -301,9 +345,9 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         branch_order_per_conn.push(dirs);
     }
 
-    // 4. Solve offsets, label outward directions, and connector specs
+    // 4. Solve offsets, outward label angles, and initial connector specs
     let mut connectors: Vec<ConnectorSpec> = Vec::with_capacity(n_conn);
-    let mut edge_offsets: Vec<(f32, f32, f32, f32)> = vec![(0.0, 0.0, 0.0, 0.0); mapped_edges.len()]; // (stop_u, stop_v, tip_u, tip_v)
+    let mut edge_offsets: Vec<(f32, f32, f32, f32)> = vec![(0.0, 0.0, 0.0, 0.0); mapped_edges.len()];
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut global_min_angle = 180.0_f32;
 
@@ -332,7 +376,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                     branch_min_ang = deg_ang;
                 }
                 if theta < PI - 0.01 {
-                    let half = (theta * 0.5).max(0.035); // clamp at ~2 deg to avoid Inf
+                    let half = (theta * 0.5).max(0.035);
                     let d_clear = effective_clear_radius / half.tan() + extra_c / (2.0 * half.sin());
                     if d_clear > stop_d {
                         stop_d = d_clear;
@@ -348,7 +392,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             c_min = c_min.min(tip_pt - Vec3::new(outer_radius, outer_radius, outer_radius));
             c_max = c_max.max(tip_pt + Vec3::new(outer_radius, outer_radius, outer_radius));
 
-            // Optimal outward circumferential direction for debossed label on this branch
             let label_dir = compute_best_label_dir(dir_i, i, dirs, normals[ci]);
 
             let branch_index = i + 1;
@@ -416,7 +459,12 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
 
         connectors.push(ConnectorSpec {
             index: ci,
-            id: conn_id,
+            id: conn_id.clone(),
+            template_id: String::new(),
+            template_count: 1,
+            is_template_canonical: true,
+            chirality: "achiral".to_string(),
+            print_id: conn_id,
             position: positions[ci].to_array(),
             outward_normal: normals[ci].to_array(),
             branches,
@@ -426,6 +474,77 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             status,
         });
     }
+
+    // 4b. Chiral-aware SO(3) symmetry deduplication
+    let sym = analyze_symmetry(&connectors);
+    let mut template_map: Vec<(String, String, usize, usize, Vec<String>)> = Vec::new();
+    for (ci, sa) in sym.iter().enumerate() {
+        let c = &mut connectors[ci];
+        c.template_id = sa.template_id.clone();
+        c.template_count = sa.group_size;
+        c.is_template_canonical = sa.is_canonical;
+        c.chirality = sa.chirality.clone();
+        c.print_id = if params.template_mode {
+            sa.template_id.clone()
+        } else {
+            c.id.clone()
+        };
+
+        if params.template_mode {
+            // Re-number branches to match the canonical template's port numbering under SO(3) rotation!
+            for (bi, br) in c.branches.iter_mut().enumerate() {
+                let canonical_port = sa.branch_perm.get(bi).copied().unwrap_or(bi) + 1;
+                br.branch_index = canonical_port;
+                br.label_text = if canonical_port == 1 {
+                    format!("{}-1", c.template_id)
+                } else {
+                    format!("{}", canonical_port)
+                };
+                if mapped_edges[br.edge_index][0] == ci {
+                    edge_branch_lookup[br.edge_index].0 = canonical_port;
+                } else {
+                    edge_branch_lookup[br.edge_index].1 = canonical_port;
+                }
+            }
+            c.branches.sort_by_key(|b| b.branch_index);
+        }
+
+        if let Some(entry) = template_map.iter_mut().find(|t| t.0 == sa.template_id) {
+            entry.4.push(c.id.clone());
+        } else {
+            template_map.push((
+                sa.template_id.clone(),
+                sa.chirality.clone(),
+                c.branches.len(),
+                ci,
+                vec![c.id.clone()],
+            ));
+        }
+    }
+
+    // Update remote target_branch_index after potential template branch alignment
+    for ci in 0..n_conn {
+        for br in &mut connectors[ci].branches {
+            let ei = br.edge_index;
+            br.target_branch_index = if mapped_edges[ei][0] == ci {
+                edge_branch_lookup[ei].1
+            } else {
+                edge_branch_lookup[ei].0
+            };
+        }
+    }
+
+    let template_groups: Vec<TemplateGroupSummary> = template_map
+        .into_iter()
+        .map(|(tid, chirality, degree, canonical_idx, member_ids)| TemplateGroupSummary {
+            template_id: tid,
+            chirality,
+            degree,
+            count: member_ids.len(),
+            canonical_connector_idx: canonical_idx,
+            member_ids,
+        })
+        .collect();
 
     // 5. Build SolvedEdges & check short-strut / sleeve-collision errors
     let mut edges: Vec<SolvedEdge> = Vec::with_capacity(mapped_edges.len());
@@ -496,9 +615,11 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             id: edge_id,
             from_connector_idx: u,
             from_connector_id: connectors[u].id.clone(),
+            from_print_id: connectors[u].print_id.clone(),
             from_branch: b_from,
             to_connector_idx: v,
             to_connector_id: connectors[v].id.clone(),
+            to_print_id: connectors[v].print_id.clone(),
             to_branch: b_to,
             raw_length_mm: round2(raw_len),
             cut_length_mm: round2(cut_len),
@@ -511,7 +632,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         });
     }
 
-    // 6. Mid-span non-adjacent strut collision check (safe for <= 800 edges)
+    // 6. Mid-span non-adjacent strut collision check
     if edges.len() <= 800 {
         let min_clear = params.pipe_od_mm + 1.0;
         let mut midspan_hits = 0usize;
@@ -522,7 +643,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             for j in (i + 1)..edges.len() {
                 let [u2, v2] = mapped_edges[j];
                 if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
-                    continue; // adjacent edges share a connector
+                    continue;
                 }
                 let (dist, _, _) = segment_segment_distance(p1, q1, positions[u2], positions[v2]);
                 if dist < min_clear {
@@ -558,7 +679,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             severity: "warn".to_string(),
             code: "HIGH_COMPLEXITY".to_string(),
             message: format!(
-                "Large build ({} connectors, {} struts). Consider using Mesh Simplification for faster printing & assembly.",
+                "Large build ({} connectors, {} struts). Consider Mesh Simplification or Symmetric Template Mode.",
                 connectors.len(),
                 edges.len()
             ),
@@ -570,7 +691,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         diagnostics.push(Diagnostic {
             severity: "info".to_string(),
             code: "NON_TRIANGULATED".to_string(),
-            message: "Frame is under-constrained by Maxwell's rule (contains non-triangulated faces). Lower the Coplanar Merge Angle to keep diagonal bracing if extra rigidity is needed.".to_string(),
+            message: "Frame is under-constrained by Maxwell's rule (contains non-triangulated faces). Lower Coplanar Merge Angle to retain diagonal bracing if needed.".to_string(),
             connector_indices: vec![],
             edge_indices: vec![],
         });
@@ -588,6 +709,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
 
     let summary = FrameSummary {
         connector_count: connectors.len(),
+        unique_template_count: template_groups.len(),
         edge_count: edges.len(),
         total_cut_length_mm: round1(total_cut_length),
         stock_pipes_needed: stock_plan.len(),
@@ -607,6 +729,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
 
     Ok(SolvedFrame {
         connectors,
+        template_groups,
         edges,
         cut_groups,
         stock_plan,
@@ -615,8 +738,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
     })
 }
 
-/// Find the circumferential direction perpendicular to `dir_i` that stays farthest from all sibling branches
-/// and prefers facing along the outward mesh normal so debossed labels are unobstructed and readable.
 fn compute_best_label_dir(
     dir_i: Vec3,
     self_idx: usize,
@@ -632,13 +753,11 @@ fn compute_best_label_dir(
         let ang = (s as f32) * TAU / (samples as f32);
         let cand = (t * ang.cos() + b * ang.sin()).normalize();
 
-        // Worst-case proximity to any sibling branch (higher means farther away from siblings)
         let mut min_away = 2.0_f32;
         for (j, &(_, _, dj)) in all_dirs.iter().enumerate() {
             if j == self_idx {
                 continue;
             }
-            // If dj points toward cand (dot > 0), that side is obstructed by sibling j!
             let away = -cand.dot(dj);
             if away < min_away {
                 min_away = away;
@@ -648,7 +767,6 @@ fn compute_best_label_dir(
             min_away = 0.0;
         }
 
-        // Secondary preference: face outward along mesh normal so labels are visible from outside
         let outward_bonus = 0.35 * cand.dot(outward_normal);
         let score = min_away + outward_bonus;
         if score > best_score {

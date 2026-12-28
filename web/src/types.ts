@@ -36,6 +36,9 @@ export interface FrameParams {
   fillet_radius_mm: number;
   extra_clearance_mm: number;
   fastener_hole_mm: number;
+  crush_rib_count: number;
+  crush_rib_height_mm: number;
+  template_mode: boolean;
   enable_labels: boolean;
   enable_branch1_ring: boolean;
   enable_flat_base: boolean;
@@ -62,6 +65,11 @@ export interface BranchSpec {
 export interface ConnectorSpec {
   index: number;
   id: string;
+  template_id: string;
+  template_count: number;
+  is_template_canonical: boolean;
+  chirality: 'achiral' | 'L' | 'R';
+  print_id: string;
   position: [number, number, number];
   outward_normal: [number, number, number];
   branches: BranchSpec[];
@@ -71,14 +79,25 @@ export interface ConnectorSpec {
   status: 'ok' | 'warn' | 'error';
 }
 
+export interface TemplateGroupSummary {
+  template_id: string;
+  chirality: 'achiral' | 'L' | 'R';
+  degree: number;
+  count: number;
+  canonical_connector_idx: number;
+  member_ids: string[];
+}
+
 export interface SolvedEdge {
   index: number;
   id: string;
   from_connector_idx: number;
   from_connector_id: string;
+  from_print_id: string;
   from_branch: number;
   to_connector_idx: number;
   to_connector_id: string;
+  to_print_id: string;
   to_branch: number;
   raw_length_mm: number;
   cut_length_mm: number;
@@ -117,6 +136,7 @@ export interface Diagnostic {
 
 export interface FrameSummary {
   connector_count: number;
+  unique_template_count: number;
   edge_count: number;
   total_cut_length_mm: number;
   stock_pipes_needed: number;
@@ -132,6 +152,7 @@ export interface FrameSummary {
 
 export interface SolvedFrame {
   connectors: ConnectorSpec[];
+  template_groups: TemplateGroupSummary[];
   edges: SolvedEdge[];
   cut_groups: CutGroup[];
   stock_plan: StockPipePlan[];

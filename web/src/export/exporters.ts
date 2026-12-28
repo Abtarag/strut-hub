@@ -1,5 +1,11 @@
 import { zipSync, strToU8 } from 'fflate';
 import type { FrameParams, SolvedFrame } from '../types';
+import {
+  buildNested3mfPlates,
+  buildSingle3mf,
+  type GeneratedPlate,
+  type PlateItemSpec,
+} from './threemf';
 
 export function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -18,6 +24,79 @@ export function downloadStl(bytes: Uint8Array, filename: string): void {
   triggerDownload(new Blob([copy.buffer], { type: 'model/stl' }), filename);
 }
 
+export function download3mf(bytes: Uint8Array, filename: string): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  triggerDownload(
+    new Blob([copy.buffer], { type: 'application/vnd.ms-package.3dmanufacturing-3dmodel+xml' }),
+    filename,
+  );
+}
+
+export function downloadSinglePart3mf(
+  displayName: string,
+  stlBytes: Uint8Array,
+  bedSizeMm: number,
+  filename: string,
+): void {
+  const mfBytes = buildSingle3mf(displayName, stlBytes, bedSizeMm);
+  download3mf(mfBytes, filename);
+}
+
+export function buildPlateSpecs(frame: SolvedFrame, params: FrameParams): PlateItemSpec[] {
+  if (params.template_mode) {
+    return frame.template_groups.map((g) => ({
+      meshKey: g.template_id,
+      displayName: `${g.template_id} (${g.degree}-way)`,
+      quantity: g.count,
+    }));
+  }
+  return frame.connectors.map((c) => ({
+    meshKey: c.id,
+    displayName: `${c.id} (${c.branches.length}-way)`,
+    quantity: 1,
+  }));
+}
+
+export function downloadNested3mfExport(
+  modelName: string,
+  frame: SolvedFrame,
+  params: FrameParams,
+  stlMap: Map<string, Uint8Array>,
+): GeneratedPlate[] {
+  const safeBase = modelName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const specs = buildPlateSpecs(frame, params);
+  const plates = buildNested3mfPlates(specs, stlMap, params.printer_bed_mm);
+
+  if (plates.length === 1) {
+    download3mf(plates[0].bytes, `${safeBase}_${plates[0].filename}`);
+  } else if (plates.length > 1) {
+    const files: Record<string, Uint8Array> = {
+      'README_PLATES.txt': strToU8(
+        [
+          `StrutHub Auto-Nested 3MF Print Plates (${params.printer_bed_mm} x ${params.printer_bed_mm} mm bed)`,
+          `========================================================================`,
+          `Total plates: ${plates.length}`,
+          ...plates.map(
+            (p) => `  ${p.filename}: ${p.partCount} parts [${p.partNames.join(', ')}]`,
+          ),
+        ].join('\n'),
+      ),
+    };
+    for (const p of plates) {
+      files[p.filename] = p.bytes;
+    }
+    const zipped = zipSync(files, { level: 3 });
+    const copy = new Uint8Array(zipped.byteLength);
+    copy.set(zipped);
+    triggerDownload(
+      new Blob([copy.buffer], { type: 'application/zip' }),
+      `${safeBase}_3mf_plates.zip`,
+    );
+  }
+  return plates;
+}
+
 export function buildCutListCsv(frame: SolvedFrame): string {
   const headers = [
     'Edge ID',
@@ -25,8 +104,10 @@ export function buildCutListCsv(frame: SolvedFrame): string {
     'Cut Length (mm)',
     'Raw Vertex Distance (mm)',
     'From Connector',
+    'From Engraved ID',
     'From Branch',
     'To Connector',
+    'To Engraved ID',
     'To Branch',
     'From Offset (mm)',
     'To Offset (mm)',
@@ -40,8 +121,10 @@ export function buildCutListCsv(frame: SolvedFrame): string {
     e.cut_length_mm.toFixed(1),
     e.raw_length_mm.toFixed(1),
     e.from_connector_id,
+    e.from_print_id,
     String(e.from_branch),
     e.to_connector_id,
+    e.to_print_id,
     String(e.to_branch),
     e.from_offset_mm.toFixed(2),
     e.to_offset_mm.toFixed(2),
@@ -56,26 +139,49 @@ export function buildAssemblyReadme(
   modelName: string,
   frame: SolvedFrame,
   params: FrameParams,
+  plates?: GeneratedPlate[],
 ): string {
+  const ribInfo =
+    params.crush_rib_count > 0
+      ? `${params.crush_rib_count} internal crush ribs (${params.crush_rib_height_mm} mm protrusion; bore wall relieved outward)`
+      : 'Disabled (smooth cylindrical bore)';
+
   const lines: string[] = [
     `StrutHub Assembly & Fabrication Package`,
     `=======================================`,
     `Model: ${modelName}`,
     `Physical Dimensions: ${frame.summary.physical_size_mm[0]} x ${frame.summary.physical_size_mm[1]} x ${frame.summary.physical_size_mm[2]} mm`,
     `Pipe / Dowel OD: ${params.pipe_od_mm} mm (Fit clearance: +${params.fit_clearance_mm} mm)`,
+    `Internal Crush Ribs: ${ribInfo}`,
     `Socket Wall: ${params.wall_thickness_mm} mm | Engagement Depth: ${params.engagement_depth_mm} mm`,
-    `Connectors: ${frame.summary.connector_count} | Struts: ${frame.summary.edge_count}`,
+    `Labeling Mode: ${params.template_mode ? `Symmetric Templates (${frame.summary.unique_template_count} unique templates for ${frame.summary.connector_count} hubs)` : `Unique Instances (${frame.summary.connector_count} hubs)`}`,
     `Total Cut Length: ${(frame.summary.total_cut_length_mm / 1000).toFixed(2)} m`,
     `Stock Pipes Needed (${params.stock_length_mm} mm, ${params.saw_kerf_mm} mm kerf): ${frame.summary.stock_pipes_needed}`,
     ``,
     `HOW TO READ PRINTED LABELS:`,
-    `- Branch 1 on every connector is engraved with "<ConnectorID>-1" (e.g. "C3-1") plus an optional tactile ring near its mouth.`,
+    `- Branch 1 on every connector is engraved with "<PrintID>-1" (e.g. "${params.template_mode ? 'T1-1' : 'C3-1'}") plus an optional tactile ring near its mouth.`,
     `- All other branches on that connector are engraved with their branch number ("2", "3", "4", ...).`,
-    `- Connect each cut strut from "<FromConnector>.<FromBranch>" to "<ToConnector>.<ToBranch>" as listed below.`,
-    ``,
-    `GROUPED CUT LIST:`,
+    `- Connect each cut strut according to the wiring table below.`,
   ];
 
+  if (params.template_mode) {
+    lines.push(``, `SYMMETRIC TEMPLATE PRINT QUANTITIES (Chiral-Safe SO(3)):`);
+    for (const g of frame.template_groups) {
+      const chir = g.chirality === 'achiral' ? '' : ` [Chiral ${g.chirality}]`;
+      lines.push(
+        `  ${g.template_id.padEnd(5)} (${g.degree}-way)${chir}: print x${g.count}  -> instances: ${g.member_ids.join(', ')}`,
+      );
+    }
+  }
+
+  if (plates && plates.length > 0) {
+    lines.push(``, `AUTO-NESTED 3MF PRINT PLATES (${params.printer_bed_mm} x ${params.printer_bed_mm} mm bed):`);
+    for (const p of plates) {
+      lines.push(`  plates/${p.filename}: ${p.partCount} parts [${p.partNames.join(', ')}]`);
+    }
+  }
+
+  lines.push(``, `GROUPED CUT LIST:`);
   for (const g of frame.cut_groups) {
     lines.push(
       `  Group ${g.group_id}: ${g.count} pcs @ ${g.nominal_length_mm.toFixed(1)} mm  [${g.edge_ids.join(', ')}]`,
@@ -90,10 +196,18 @@ export function buildAssemblyReadme(
 
   lines.push(``, `FULL STRUT WIRING TABLE:`);
   for (const e of frame.edges) {
+    const fromLbl =
+      params.template_mode
+        ? `${e.from_connector_id}[${e.from_print_id}].${e.from_branch}`
+        : `${e.from_connector_id}.${e.from_branch}`;
+    const toLbl =
+      params.template_mode
+        ? `${e.to_connector_id}[${e.to_print_id}].${e.to_branch}`
+        : `${e.to_connector_id}.${e.to_branch}`;
     lines.push(
       `  ${e.id.padEnd(5)} [Grp ${e.cut_group.padEnd(2)}]  ${e.cut_length_mm
         .toFixed(1)
-        .padStart(7)} mm   ${e.from_connector_id}.${e.from_branch} <--> ${e.to_connector_id}.${e.to_branch}`,
+        .padStart(7)} mm   ${fromLbl} <--> ${toLbl}`,
     );
   }
 
@@ -108,8 +222,11 @@ export function downloadProjectZip(
   fitGaugeStl?: Uint8Array,
 ): void {
   const safeBase = modelName.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const specs = buildPlateSpecs(frame, params);
+  const plates = buildNested3mfPlates(specs, connectorStls, params.printer_bed_mm);
+
   const files: Record<string, Uint8Array> = {
-    'README_ASSEMBLY.txt': strToU8(buildAssemblyReadme(modelName, frame, params)),
+    'README_ASSEMBLY.txt': strToU8(buildAssemblyReadme(modelName, frame, params, plates)),
     'cut_list.csv': strToU8(buildCutListCsv(frame)),
   };
 
@@ -117,10 +234,23 @@ export function downloadProjectZip(
     files['00_FIT_TEST_GAUGE_PRINT_FIRST.stl'] = fitGaugeStl;
   }
 
-  for (const c of frame.connectors) {
-    const stl = connectorStls.get(c.id);
-    if (stl) {
-      files[`connectors/${c.id}_${c.branches.length}way.stl`] = stl;
+  for (const p of plates) {
+    files[`plates/${p.filename}`] = p.bytes;
+  }
+
+  if (params.template_mode) {
+    for (const g of frame.template_groups) {
+      const stl = connectorStls.get(g.template_id);
+      if (stl) {
+        files[`connectors/${g.template_id}_${g.degree}way_print_x${g.count}.stl`] = stl;
+      }
+    }
+  } else {
+    for (const c of frame.connectors) {
+      const stl = connectorStls.get(c.id);
+      if (stl) {
+        files[`connectors/${c.id}_${c.branches.length}way.stl`] = stl;
+      }
     }
   }
 
@@ -149,16 +279,38 @@ export function openPrintableGuide(
     )
     .join('');
 
+  const templateSection = params.template_mode
+    ? `<h2>Symmetric Template Print Quantities (${frame.template_groups.length} Unique Templates)</h2>
+       <table><thead><tr><th>Template</th><th>Branches</th><th>Qty to Print</th><th>Model Locations</th></tr></thead><tbody>
+       ${frame.template_groups
+         .map(
+           (g) => `<tr>
+             <td class="mono"><strong>${g.template_id}</strong></td>
+             <td class="mono">${g.degree}-way</td>
+             <td class="mono"><strong>&times;${g.count}</strong></td>
+             <td class="mono small">${g.member_ids.join(', ')}</td>
+           </tr>`,
+         )
+         .join('')}
+       </tbody></table>`
+    : '';
+
   const edgeRows = frame.edges
-    .map(
-      (e) => `<tr>
+    .map((e) => {
+      const fromTxt = params.template_mode
+        ? `${e.from_connector_id} (${e.from_print_id}).${e.from_branch}`
+        : `${e.from_connector_id}.${e.from_branch}`;
+      const toTxt = params.template_mode
+        ? `${e.to_connector_id} (${e.to_print_id}).${e.to_branch}`
+        : `${e.to_connector_id}.${e.to_branch}`;
+      return `<tr>
         <td class="mono"><strong>${e.id}</strong></td>
         <td class="mono">${e.cut_group}</td>
         <td class="mono"><strong>${e.cut_length_mm.toFixed(1)} mm</strong></td>
-        <td class="mono">${e.from_connector_id}.${e.from_branch} &harr; ${e.to_connector_id}.${e.to_branch}</td>
+        <td class="mono">${fromTxt} &harr; ${toTxt}</td>
         <td class="mono small">${e.from_offset_mm.toFixed(1)} / ${e.to_offset_mm.toFixed(1)} mm</td>
-      </tr>`,
-    )
+      </tr>`;
+    })
     .join('');
 
   const pipeBars = frame.stock_plan
@@ -175,6 +327,11 @@ export function openPrintableGuide(
       </div>`;
     })
     .join('');
+
+  const ribSummary =
+    params.crush_rib_count > 0
+      ? `${params.crush_rib_count} ribs (${params.crush_rib_height_mm} mm)`
+      : 'Smooth bore';
 
   win.document.write(`<!doctype html>
 <html>
@@ -203,16 +360,17 @@ export function openPrintableGuide(
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
       <h1>StrutHub Fabrication &amp; Cut Guide — ${modelName}</h1>
-      <div class="muted">Branch 1 on every connector is engraved <strong>C#-1</strong>; remaining branches are engraved <strong>2, 3, 4...</strong></div>
+      <div class="muted">Branch 1 on every connector is engraved <strong>${params.template_mode ? 'T#-1' : 'C#-1'}</strong>; remaining branches are engraved <strong>2, 3, 4...</strong></div>
     </div>
     <button onclick="window.print()" style="padding:8px 14px;background:#d4551f;color:#fff;border:none;border-radius:5px;cursor:pointer;font-weight:600;">Print / Save PDF</button>
   </div>
   <div class="meta">
     <div><strong>Finished Size</strong><br/>${frame.summary.physical_size_mm.join(' × ')} mm</div>
-    <div><strong>Tube OD / Fit</strong><br/>${params.pipe_od_mm} mm (+${params.fit_clearance_mm} mm)</div>
-    <div><strong>Parts</strong><br/>${frame.summary.connector_count} hubs / ${frame.summary.edge_count} struts</div>
+    <div><strong>Tube OD / Ribs</strong><br/>${params.pipe_od_mm} mm (+${params.fit_clearance_mm}) · ${ribSummary}</div>
+    <div><strong>Parts</strong><br/>${frame.summary.connector_count} hubs (${frame.summary.unique_template_count} unique) / ${frame.summary.edge_count} struts</div>
     <div><strong>Raw Stock (${params.stock_length_mm} mm)</strong><br/>${frame.summary.stock_pipes_needed} pipes (${(frame.summary.total_cut_length_mm / 1000).toFixed(2)} m cut)</div>
   </div>
+  ${templateSection}
   <h2>Grouped Cut Summary</h2>
   <table><thead><tr><th>Group</th><th>Nominal Cut</th><th>Qty</th><th>Edges</th></tr></thead><tbody>${groupRows}</tbody></table>
   <h2>1D Stock Pipe Cutting Plan (Kerf ${params.saw_kerf_mm} mm)</h2>

@@ -1,0 +1,17 @@
+{
+  "name": "StrutHub — 3D Frame & Connector Generator",
+  "short_name": "StrutHub",
+  "description": "Convert 3D models (STL/OBJ) into full-scale tubular frames with smoothly filleted, crush-ribbed, debossed-labeled 3D-printable connectors — 100% client-side in Rust WebAssembly.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f1efe9",
+  "theme_color": "#191b1f",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

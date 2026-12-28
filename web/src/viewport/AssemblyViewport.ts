@@ -169,7 +169,9 @@ export class AssemblyViewport {
     this.clearSceneGroups();
 
     const pipeR = params.pipe_od_mm * 0.5;
-    const sleeveR = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + params.wall_thickness_mm;
+    const ribRelief = params.crush_rib_count > 0 ? params.crush_rib_height_mm : 0;
+    const sleeveR =
+      (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + ribRelief + params.wall_thickness_mm;
 
     // 1. Scale grid helper cleanly to physical model size
     const maxDim = Math.max(...frame.summary.physical_size_mm, 500);
@@ -301,11 +303,12 @@ export class AssemblyViewport {
       this.connectorGroups.push(grp);
 
       // Floating ID sprite
-      const sprite = this.createBadgeSprite(conn.id, false);
+      const badgeLabel = params.template_mode ? `${conn.id}·${conn.template_id}` : conn.id;
+      const sprite = this.createBadgeSprite(badgeLabel, false);
       const outDir = toScene(conn.outward_normal).normalize();
       sprite.position.copy(pos).addScaledVector(outDir, sleeveR * 2.4 + badgeScale * 0.35);
-      sprite.scale.set(badgeScale, badgeScale * 0.54, 1);
-      sprite.userData = { kind: 'connector', index: conn.index, id: conn.id };
+      sprite.scale.set(params.template_mode ? badgeScale * 1.25 : badgeScale, badgeScale * 0.54, 1);
+      sprite.userData = { kind: 'connector', index: conn.index, id: badgeLabel };
       this.labelGroup.add(sprite);
       this.labelSprites.push(sprite);
     }
@@ -398,7 +401,7 @@ export class AssemblyViewport {
           sprite.userData.active = isSelected;
           const oldMat = sprite.material as THREE.SpriteMaterial;
           oldMat.map?.dispose();
-          oldMat.map = this.makeBadgeTexture(conn.id, isSelected);
+          oldMat.map = this.makeBadgeTexture((sprite.userData.id as string) || conn.id, isSelected);
           oldMat.needsUpdate = true;
         }
       }
