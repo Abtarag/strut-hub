@@ -56,6 +56,7 @@ export interface FrameParams {
   stock_length_mm: number;
   saw_kerf_mm: number;
   voxel_size_mm: number;
+  excluded_vertices: number[];
 }
 
 export interface BranchSpec {
@@ -85,6 +86,7 @@ export interface ConnectorSpec {
   outward_normal: [number, number, number];
   bridge_nodes: [number, number, number][];
   bridge_segments: [number, number][];
+  source_vertex_indices: number[];
   branches: BranchSpec[];
   min_angle_deg: number;
   max_radius_mm: number;

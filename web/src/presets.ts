@@ -166,4 +166,5 @@ export const DEFAULT_FRAME_PARAMS: FrameParams = {
   stock_length_mm: 3048.0,
   saw_kerf_mm: 3.0,
   voxel_size_mm: 0.0,
+  excluded_vertices: [],
 };

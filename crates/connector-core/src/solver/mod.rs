@@ -73,6 +73,9 @@ pub struct FrameParams {
     pub saw_kerf_mm: f32,
     /// Voxel pitch override (mm); 0.0 = automatic adaptive resolution.
     pub voxel_size_mm: f32,
+    /// Optional raw graph vertex indices removed by the user (e.g. to create openings/doorways).
+    #[serde(default)]
+    pub excluded_vertices: Vec<usize>,
 }
 
 fn default_pipe_id() -> f32 {
@@ -116,6 +119,7 @@ impl Default for FrameParams {
             stock_length_mm: 3048.0,
             saw_kerf_mm: 3.0,
             voxel_size_mm: 0.0,
+            excluded_vertices: Vec::new(),
         }
     }
 }
@@ -176,6 +180,9 @@ pub struct ConnectorSpec {
     /// Internal printed beam segments connecting `bridge_nodes` for merged bridge connectors.
     #[serde(default)]
     pub bridge_segments: Vec<[usize; 2]>,
+    /// Original raw graph vertex index(es) belonging to this connector (used for interactive removal/restoration).
+    #[serde(default)]
+    pub source_vertex_indices: Vec<usize>,
     /// Branches ordered canonically 1..=degree.
     pub branches: Vec<BranchSpec>,
     /// Minimum pairwise angle between any two branches at this connector (degrees).
@@ -342,10 +349,33 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
     let center_xy = Vec3::new((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5, bmin.z);
 
     let scaled_verts: Vec<Vec3> = raw_verts.iter().map(|&v| (v - center_xy) * scale).collect();
-    let physical_size = raw_size * scale;
 
-    // 2. Canonical bottom-to-top spatial ordering of raw vertices
-    let mut order: Vec<usize> = (0..scaled_verts.len()).collect();
+    // 2. Filter out user-removed vertices (and any vertices that become isolated/degree-0),
+    //    keeping original scale/centering locked so removing hubs never shifts or shrinks the frame!
+    let excluded_set: std::collections::HashSet<usize> =
+        params.excluded_vertices.iter().copied().collect();
+    let mut surviving_raw_edges: Vec<[usize; 2]> = Vec::with_capacity(graph.edges.len());
+    let mut raw_deg = vec![0usize; scaled_verts.len()];
+    for &[u, v] in &graph.edges {
+        if u < scaled_verts.len()
+            && v < scaled_verts.len()
+            && u != v
+            && !excluded_set.contains(&u)
+            && !excluded_set.contains(&v)
+        {
+            surviving_raw_edges.push([u, v]);
+            raw_deg[u] += 1;
+            raw_deg[v] += 1;
+        }
+    }
+    if surviving_raw_edges.is_empty() {
+        return Err("Cannot remove all hubs — at least one strut must remain.".to_string());
+    }
+
+    // Canonical bottom-to-top spatial ordering of surviving active vertices
+    let mut order: Vec<usize> = (0..scaled_verts.len())
+        .filter(|&i| raw_deg[i] > 0)
+        .collect();
     order.sort_by(|&a, &b| {
         let va = scaled_verts[a];
         let vb = scaled_verts[b];
@@ -358,9 +388,9 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         })
     });
 
-    let mut old_to_v = vec![0usize; scaled_verts.len()];
+    let mut old_to_v: Vec<Option<usize>> = vec![None; scaled_verts.len()];
     for (new_idx, &old_idx) in order.iter().enumerate() {
-        old_to_v[old_idx] = new_idx;
+        old_to_v[old_idx] = Some(new_idx);
     }
 
     let v_positions: Vec<Vec3> = order.iter().map(|&i| scaled_verts[i]).collect();
@@ -369,13 +399,21 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         .map(|&i| raw_norms.get(i).copied().unwrap_or(Vec3::Z).normalize_or(Vec3::Z))
         .collect();
 
-    let mut raw_edges: Vec<[usize; 2]> = graph
-        .edges
+    // Update reported physical dimensions to reflect the remaining active frame
+    let mut act_min = v_positions[0];
+    let mut act_max = v_positions[0];
+    for &vp in &v_positions {
+        act_min = act_min.min(vp);
+        act_max = act_max.max(vp);
+    }
+    let physical_size = act_max - act_min;
+
+    let mut raw_edges: Vec<[usize; 2]> = surviving_raw_edges
         .iter()
-        .map(|&[u, v]| {
-            let cu = old_to_v[u];
-            let cv = old_to_v[v];
-            if cu < cv { [cu, cv] } else { [cv, cu] }
+        .filter_map(|&[u, v]| {
+            let cu = old_to_v[u]?;
+            let cv = old_to_v[v]?;
+            Some(if cu < cv { [cu, cv] } else { [cv, cu] })
         })
         .collect();
     raw_edges.sort_unstable();
@@ -803,6 +841,11 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             });
         }
 
+        let source_vertex_indices: Vec<usize> = conn_member_verts[ci]
+            .iter()
+            .map(|&vi| order[vi])
+            .collect();
+
         connectors.push(ConnectorSpec {
             index: ci,
             id: conn_id.clone(),
@@ -815,6 +858,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             outward_normal: normals[ci].to_array(),
             bridge_nodes: bridge_nodes_per_conn[ci].clone(),
             bridge_segments: bridge_segs_per_conn[ci].clone(),
+            source_vertex_indices,
             branches,
             min_angle_deg: round1(conn_min_angle),
             max_radius_mm: round2(max_tip),

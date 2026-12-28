@@ -52,6 +52,8 @@ class StrutHubApp {
 
   private assemblyStep: number | null = null; // null = full frame
   private playTimer: number | null = null;
+  private editMode = false;
+  private undoRemovedStack: number[][] = [];
 
   constructor() {
     this.renderShell();
@@ -69,7 +71,7 @@ class StrutHubApp {
     if (
       typeof navigator !== 'undefined' &&
       'serviceWorker' in navigator &&
-      (location.protocol === 'https:' || location.hostname === 'localhost') &&
+      location.protocol === 'https:' &&
       !location.hostname.endsWith('scf.usercontent.goog')
     ) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -93,10 +95,16 @@ class StrutHubApp {
     const sampleOptions = SAMPLE_MODELS.map(
       (s) => `<option value="${s.id}">${s.label}</option>`,
     ).join('');
+    const welcomeSampleBtns = SAMPLE_MODELS.map(
+      (s) => `<button type="button" class="sample-pick-btn" data-welcome-sample="${s.id}">${s.label}</button>`,
+    ).join('');
     const presetOptions =
       TUBE_PRESETS.map((p) => `<option value="${p.id}">${p.name}</option>`).join('') +
       `<option value="custom">Custom Dimensions…</option>`;
     const chevronSvg = `<svg class="accordion-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 4 10 8 6 12"/></svg>`;
+    const uploadSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+    const helpDot = (tip: string) =>
+      `<button type="button" class="help-dot" data-help="${tip.replace(/"/g, '&quot;')}" aria-label="More info">?</button>`;
 
     app.innerHTML = `
       <header class="topbar">
@@ -115,10 +123,11 @@ class StrutHubApp {
           <div class="divider-v"></div>
           <div class="file-controls">
             <input type="file" id="file-input" accept=".stl,.obj" hidden />
-            <button id="btn-upload" class="btn">Upload STL/OBJ</button>
+            <button id="btn-upload" class="btn btn-upload-prominent" title="Upload your own .STL or .OBJ 3D model">${uploadSvg}<span>Upload 3D Model</span></button>
             <select id="sample-select" class="select-compact" aria-label="Sample 3D Models">
               ${sampleOptions}
             </select>
+            <button id="btn-open-welcome" class="btn btn-sm" title="Open Quick-Start & Upload picker" style="padding:0 7px;">Start</button>
           </div>
         </div>
 
@@ -131,10 +140,10 @@ class StrutHubApp {
         </div>
 
         <div class="header-actions">
-          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-tolerance fit calibration strip">Fit Strip</button>
-          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock layout guide">Guide</button>
+          <button id="btn-fit-gauge" class="btn" title="Preview &amp; print a small 5-size test strip to dial in your printer's pipe fit">Fit Strip</button>
+          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock pipe cutting diagram">Guide</button>
           <button id="btn-export-csv" class="btn" title="Download cut list spreadsheet (.csv)">CSV</button>
-          <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto printer-bed 3MF plates">3MF</button>
+          <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto 3D-printer bed plates (.3mf)">3MF</button>
           <button id="btn-export-zip" class="btn btn-primary">Export ZIP</button>
         </div>
       </header>
@@ -143,34 +152,52 @@ class StrutHubApp {
         <aside class="sidebar-left">
           <section class="panel-section">
             <div class="section-header">
-              <h2 class="section-title">Frame &amp; Stock</h2>
+              <h2 class="section-title">Frame &amp; Pipe Material</h2>
               <span class="section-meta" id="phys-dim-meta">—</span>
             </div>
 
             <div class="field">
               <div class="field-row">
-                <label for="in-target-size">Finished Size (Max Axis)</label>
+                <label for="in-target-size" class="label-with-help">
+                  Finished Size
+                  ${helpDot('Sets the largest outer dimension (width, depth, or height) of your real-world built frame in millimeters. Strut cut lengths update automatically.')}
+                </label>
                 <span class="field-val" id="val-target-size">2200 mm</span>
               </div>
               <input id="in-target-size" type="range" min="250" max="4500" step="25" value="2200" />
             </div>
 
             <div class="field">
-              <label for="in-preset" style="display:block;margin-bottom:4px;">Material Preset</label>
+              <div class="field-row">
+                <label for="in-preset" class="label-with-help">
+                  Pipe / Dowel Preset
+                  ${helpDot('Pre-fills common hardware-store PVC pipes, steel conduit, wooden dowels, and square tubing. Pick Custom to type your own measured stock size.')}
+                </label>
+              </div>
               <select id="in-preset" class="input-select">${presetOptions}</select>
             </div>
 
             <div class="field">
-              <label style="display:block;margin-bottom:4px;">Joint Style</label>
-              <div class="seg-control" id="seg-joint-style" role="group" aria-label="Joint Style">
+              <div class="field-row">
+                <label class="label-with-help">
+                  Connector Style
+                  ${helpDot('Female Socket wraps around the outside of any pipe or solid dowel (strongest & works with everything). Male Plug inserts inside hollow tubing for a sleek flush outer look.')}
+                </label>
+              </div>
+              <div class="seg-control" id="seg-joint-style" role="group" aria-label="Connector Style">
                 <button type="button" class="seg-btn active" data-val="female_socket">Female Socket</button>
                 <button type="button" class="seg-btn" data-val="male_plug">Male Plug</button>
               </div>
             </div>
 
             <div class="field">
-              <label style="display:block;margin-bottom:4px;">Tube Cross-Section</label>
-              <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Cross-Section">
+              <div class="field-row">
+                <label class="label-with-help">
+                  Tube Shape
+                  ${helpDot('Match the shape of your stock material: round PVC/dowels/conduit or square aluminum/wood tubing.')}
+                </label>
+              </div>
+              <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Shape">
                 <button type="button" class="seg-btn active" data-val="round">Round Tube</button>
                 <button type="button" class="seg-btn" data-val="square">Square Tube</button>
               </div>
@@ -178,18 +205,28 @@ class StrutHubApp {
 
             <div class="field field-grid">
               <div>
-                <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
+                <div class="field-row">
+                  <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
+                </div>
                 <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
               </div>
               <div>
-                <label for="in-clear">Fit Clearance (mm)</label>
+                <div class="field-row">
+                  <label for="in-clear" class="label-with-help">
+                    Clearance (mm)
+                    <button type="button" class="guide-link-btn" id="btn-clearance-guide" title="Open material-by-material clearance guide">Guide</button>
+                  </label>
+                </div>
                 <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
               </div>
             </div>
 
             <div class="field field-grid" id="row-pipe-id" style="display:none;">
               <div>
-                <label for="in-id" id="lbl-id">Inner Dia (mm)</label>
+                <label for="in-id" id="lbl-id" class="label-with-help">
+                  Inner Dia (mm)
+                  ${helpDot('Inside opening of your hollow tube. Male plug pegs are sized to Inner Diameter minus Fit Clearance.')}
+                </label>
                 <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
               </div>
               <div style="display:flex;align-items:flex-end;">
@@ -199,7 +236,10 @@ class StrutHubApp {
 
             <div class="field field-grid">
               <div>
-                <label for="in-ribs">Crush Ribs</label>
+                <label for="in-ribs" class="label-with-help">
+                  Grip Ribs
+                  ${helpDot('Thin internal ridges (crush ribs) that gently flex when you push the pipe in—eliminating wobble even if pipe diameters vary slightly.')}
+                </label>
                 <select id="in-ribs" class="input-select">
                   <option value="0">Off (Smooth)</option>
                   <option value="4" selected>4 Ribs (Grip)</option>
@@ -222,28 +262,43 @@ class StrutHubApp {
             <div class="accordion-body">
               <div class="field field-grid">
                 <div>
-                  <label for="in-wall">Wall (mm)</label>
+                  <label for="in-wall" class="label-with-help">
+                    Wall (mm)
+                    ${helpDot('Thickness of the 3D-printed socket walls. 3.0–3.5 mm gives strong, durable joints for PVC or wooden frames.')}
+                  </label>
                   <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
                 </div>
                 <div>
-                  <label for="in-engage">Depth (mm)</label>
+                  <label for="in-engage" class="label-with-help">
+                    Depth (mm)
+                    ${helpDot('How far each pipe slides into its socket (or how long each male peg is). Deeper = stiffer joints.')}
+                  </label>
                   <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
                 </div>
               </div>
 
               <div class="field field-grid">
                 <div>
-                  <label for="in-fillet">Hub Fillet (mm)</label>
+                  <label for="in-fillet" class="label-with-help">
+                    Hub Fillet (mm)
+                    ${helpDot('Smooth curved transition where branches meet the center hub. Bigger fillets make connectors much stronger against snapping.')}
+                  </label>
                   <input id="in-fillet" class="input-num" type="number" step="0.5" min="1" max="20" value="6.5" />
                 </div>
                 <div>
-                  <label for="in-fastener">Bolt Hole (mm)</label>
+                  <label for="in-fastener" class="label-with-help">
+                    Bolt Hole (mm)
+                    ${helpDot('Adds a cross-hole through every branch so you can lock pipes with a screw, bolt, or pin. Set to 0 for no holes.')}
+                  </label>
                   <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
                 </div>
               </div>
 
               <div class="field">
-                <label for="in-quality" style="display:block;margin-bottom:4px;">3D Print Resolution</label>
+                <label for="in-quality" class="label-with-help" style="margin-bottom:4px;">
+                  3D Print Smoothness
+                  ${helpDot('Controls triangle detail of exported STL/3MF files. Auto gives crisp readable engravings while keeping downloads fast.')}
+                </label>
                 <select id="in-quality" class="input-select">
                   <option value="0" selected>Auto (Balanced Print Quality)</option>
                   <option value="0.65">Fast Draft (0.65 mm)</option>
@@ -254,49 +309,54 @@ class StrutHubApp {
 
               <label class="checkbox-row">
                 <input id="in-closing-sockets" type="checkbox" />
-                <span>Open-C Closing Sockets <span class="pill pill-teal" id="closing-count-pill" style="margin-left:4px;">Off</span></span>
+                <span class="label-with-help">Open-C Closing Sockets <span class="pill pill-teal" id="closing-count-pill">Off</span> ${helpDot('Cuts a side drop-in slot on final loop-closing struts so you can snap the last pipe into place without flexing the whole frame.')}</span>
               </label>
               <label class="checkbox-row">
                 <input id="in-merge-bridges" type="checkbox" />
-                <span>Merge Colliding Short Edges</span>
+                <span class="label-with-help">Merge Colliding Short Edges ${helpDot('Fuses two nearby hubs into one single 3D-printed bridge piece when the edge between them is too short for a pipe.')}</span>
               </label>
               <label class="checkbox-row">
                 <input id="in-template-mode" type="checkbox" />
-                <span>Symmetric Templates <span class="pill pill-info" id="sym-savings-pill" style="margin-left:4px;">—</span></span>
+                <span class="label-with-help">Identical Hub Templates <span class="pill pill-info" id="sym-savings-pill">—</span> ${helpDot('Finds hubs with the exact same branch angles and groups them into shared templates (like T1 ×12) so you can print copies of fewer unique files.')}</span>
               </label>
               <label class="checkbox-row">
                 <input id="in-labels" type="checkbox" checked />
-                <span>Debossed Labels (<code>C#-1</code>, <code>2, 3…</code>)</span>
+                <span class="label-with-help">Engraved Branch IDs (<code>C#-1</code>, <code>2, 3…</code>) ${helpDot('Carves the hub ID and branch numbers directly into every 3D-printed connector so assembly is foolproof.')}</span>
               </label>
               <label class="checkbox-row">
                 <input id="in-b1ring" type="checkbox" checked />
-                <span>Branch-1 Tactile Ring</span>
+                <span class="label-with-help">Branch-1 Tactile Ring ${helpDot('Adds a subtle machined groove near the mouth of Branch 1 on Female Sockets so you can spot Branch 1 instantly by touch.')}</span>
               </label>
               <label class="checkbox-row">
                 <input id="in-flatbase" type="checkbox" checked />
-                <span>Auto-Orient + Flat Base Pad</span>
+                <span class="label-with-help">Auto-Orient + Flat Base Pad ${helpDot('Rotates each connector for minimal 3D-printer supports and shaves a tiny flat spot on the bottom for rock-solid bed adhesion.')}</span>
               </label>
             </div>
           </details>
 
           <details class="accordion" id="acc-mesh-prep">
             <summary class="accordion-summary">
-              <span class="accordion-left">${chevronSvg}<span class="section-title">Mesh Simplification</span></span>
+              <span class="accordion-left">${chevronSvg}<span class="section-title">Simplify 3D Model</span></span>
               <span class="section-meta" id="mesh-raw-meta">—</span>
             </summary>
             <div class="accordion-body">
               <div class="field">
                 <div class="field-row">
-                  <label for="in-coplanar">Coplanar Edge Merge</label>
+                  <label for="in-coplanar" class="label-with-help">
+                    Remove Flat Diagonals
+                    ${helpDot('Removes diagonal lines across flat walls (like the X across a square face). Keep at 0° for maximum triangle rigidity, or raise to 2°+ for open square/polygon faces.')}
+                  </label>
                   <span class="field-val" id="val-coplanar">0.5°</span>
                 </div>
                 <input id="in-coplanar" type="range" min="0" max="20" step="0.5" value="0.5" />
-                <div class="hint-text">0° keeps triangle diagonals for rigidity; &gt;1° drops flat diagonals.</div>
               </div>
 
               <div class="field">
                 <div class="field-row">
-                  <label for="in-decimate">QEM Simplification</label>
+                  <label for="in-decimate" class="label-with-help">
+                    Reduce Complexity
+                    ${helpDot('Automatically simplifies high-detail 3D models (via quadric mesh decimation) into fewer hubs and pipes so the physical frame stays practical to build.')}
+                  </label>
                   <span class="field-val" id="val-decimate">Full</span>
                 </div>
                 <input id="in-decimate" type="range" min="0" max="100" step="1" value="100" />
@@ -304,7 +364,10 @@ class StrutHubApp {
 
               <div class="field">
                 <div class="field-row">
-                  <label for="in-short-edge">Short-Edge Collapse</label>
+                  <label for="in-short-edge" class="label-with-help">
+                    Merge Tiny Edges
+                    ${helpDot('Collapses very short edges in the uploaded model that would otherwise be too short to cut from pipe.')}
+                  </label>
                   <span class="field-val" id="val-short-edge">Off</span>
                 </div>
                 <input id="in-short-edge" type="range" min="0" max="10" step="0.5" value="0" />
@@ -314,27 +377,39 @@ class StrutHubApp {
 
           <details class="accordion" id="acc-stock-bed">
             <summary class="accordion-summary">
-              <span class="accordion-left">${chevronSvg}<span class="section-title">Stock Pipe &amp; Bed</span></span>
+              <span class="accordion-left">${chevronSvg}<span class="section-title">Stock Pipe &amp; Printer Bed</span></span>
               <span class="section-meta" id="meta-stock-bed">3048mm · 220mm</span>
             </summary>
             <div class="accordion-body">
               <div class="field field-grid">
                 <div>
-                  <label for="in-stock">Raw Pipe (mm)</label>
+                  <label for="in-stock" class="label-with-help">
+                    Raw Pipe (mm)
+                    ${helpDot('Length of each uncut pipe or dowel you buy at the store (e.g. 3048 mm = 10 ft US PVC).')}
+                  </label>
                   <input id="in-stock" class="input-num" type="number" step="50" min="300" max="12000" value="3048" />
                 </div>
                 <div>
-                  <label for="in-kerf">Saw Kerf (mm)</label>
+                  <label for="in-kerf" class="label-with-help">
+                    Saw Kerf (mm)
+                    ${helpDot('Width of material turned into dust by your saw blade on each cut (typically 2–3 mm). Automatically included in the Stock Plan.')}
+                  </label>
                   <input id="in-kerf" class="input-num" type="number" step="0.5" min="0" max="10" value="3.0" />
                 </div>
               </div>
               <div class="field field-grid">
                 <div>
-                  <label for="in-bed">Printer Bed (mm)</label>
+                  <label for="in-bed" class="label-with-help">
+                    Printer Bed (mm)
+                    ${helpDot('Width of your 3D printer build plate (e.g. 220 mm for Ender 3 / Bambu). Flags any hub that is too big to fit.')}
+                  </label>
                   <input id="in-bed" class="input-num" type="number" step="10" min="120" max="600" value="220" />
                 </div>
                 <div>
-                  <label for="in-grouptol">Group Tol (mm)</label>
+                  <label for="in-grouptol" class="label-with-help">
+                    Group Tol (mm)
+                    ${helpDot('Buckets nearly identical strut lengths (within ±this tolerance) into one Cut Group (A, B, C…) to speed up batch cutting.')}
+                  </label>
                   <input id="in-grouptol" class="input-num" type="number" step="0.1" min="0.1" max="5" value="0.5" />
                 </div>
               </div>
@@ -357,12 +432,13 @@ class StrutHubApp {
 
           <div class="viewport-overlay-top">
             <div class="viewport-toolbar">
-              <button class="toggle-chip active" id="tog-ghost">Ghost</button>
-              <button class="toggle-chip active" id="tog-labels">IDs</button>
-              <button class="toggle-chip" id="tog-xray">X-Ray</button>
-              <button class="toggle-chip" id="tog-stability">Stability</button>
+              <button class="toggle-chip active" id="tog-ghost" title="Show translucent original 3D shape">Ghost</button>
+              <button class="toggle-chip active" id="tog-labels" title="Show hub ID tags in 3D">IDs</button>
+              <button class="toggle-chip" id="tog-xray" title="Make struts translucent to inspect inner hubs">X-Ray</button>
+              <button class="toggle-chip" id="tog-stability" title="Show center-of-mass &amp; ground footprint stability">Stability</button>
               <button class="toggle-chip" id="tog-build-order" title="Step through rigid bottom-up assembly sequence">Build Order</button>
-              <button class="toggle-chip" id="btn-fit-cam">Reset</button>
+              <button class="toggle-chip" id="tog-edit-frame" title="Click hubs to remove them and create openings or doorways">Edit Hubs</button>
+              <button class="toggle-chip" id="btn-fit-cam" title="Re-center 3D camera">Reset</button>
             </div>
             <div class="viewport-toolbar" style="padding: 4px 10px; font-family: var(--font-mono); font-size: 11px;" id="model-filename-pill">
               geodesic_dome.stl
@@ -371,7 +447,18 @@ class StrutHubApp {
 
           <div class="viewport-overlay-bottom">
             <div class="viewport-hint" id="viewport-hint">
-              Click any hub or strut to inspect · Drag to orbit · Toggle <strong>Build Order</strong> for assembly steps
+              Click any hub to inspect · Drag to orbit · Use <strong>Edit Hubs</strong> to remove connectors &amp; make openings
+            </div>
+            <div class="edit-frame-bar hidden" id="edit-frame-bar">
+              <div class="edit-frame-msg">
+                <strong>Edit Mode:</strong> Click any hub to remove it (makes openings/doorways). Click faded red spheres to restore.
+                <span class="pill pill-err" id="edit-removed-pill">0 removed</span>
+              </div>
+              <div class="edit-frame-actions">
+                <button class="btn btn-sm" id="btn-edit-undo" disabled>Undo</button>
+                <button class="btn btn-sm" id="btn-edit-restore-all" disabled>Restore All</button>
+                <button class="btn btn-sm btn-primary" id="btn-edit-done">Done</button>
+              </div>
             </div>
             <div class="assembly-scrubber hidden" id="assembly-scrubber">
               <button class="btn btn-sm" id="btn-step-play" title="Play rigid-first bottom-up assembly order">▶ Play</button>
@@ -410,17 +497,18 @@ class StrutHubApp {
             <div class="connector-selector-bar">
               <div style="display:flex;align-items:center;gap:5px;min-width:0;">
                 <button class="btn btn-sm" id="btn-prev-conn" aria-label="Previous connector">◀</button>
-                <select id="connector-select" class="select-compact" style="height:27px;max-width:142px;font-family:var(--font-mono);font-weight:600;"></select>
+                <select id="connector-select" class="select-compact" style="height:27px;max-width:128px;font-family:var(--font-mono);font-weight:600;"></select>
                 <button class="btn btn-sm" id="btn-next-conn" aria-label="Next connector">▶</button>
               </div>
-              <div style="display:flex;gap:5px;">
+              <div style="display:flex;gap:4px;">
+                <button class="btn btn-sm btn-danger-subtle" id="btn-remove-selected-hub" title="Remove this connector &amp; its attached struts (create an opening)">Remove</button>
                 <button class="btn btn-sm" id="btn-download-single-3mf" title="Download single part as .3MF (millimeters + named)">3MF</button>
                 <button class="btn btn-sm btn-primary" id="btn-download-single-stl">STL</button>
               </div>
             </div>
 
             <div class="connector-stats-grid" id="connector-stats">
-              <div class="stat-box"><div class="k">Symmetry</div><div class="v" id="cs-sym">—</div></div>
+              <div class="stat-box"><div class="k">Group</div><div class="v" id="cs-sym">—</div></div>
               <div class="stat-box"><div class="k">Min Angle</div><div class="v" id="cs-ang">—</div></div>
               <div class="stat-box"><div class="k">Print Box</div><div class="v" id="cs-box">—</div></div>
             </div>
@@ -443,7 +531,7 @@ class StrutHubApp {
 
               <details class="sub-accordion" id="acc-templates">
                 <summary>
-                  <span class="section-title">SO(3) Congruent Templates</span>
+                  <span class="section-title">Identical Hub Templates</span>
                   <span class="section-meta" id="templates-meta">—</span>
                 </summary>
                 <div class="sub-accordion-body">
@@ -514,6 +602,110 @@ class StrutHubApp {
         </aside>
       </main>
 
+      <!-- First-Time Welcome & Prominent Upload Modal -->
+      <div class="welcome-backdrop visible" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+        <div class="welcome-card">
+          <div class="welcome-header">
+            <div>
+              <h2 class="welcome-title" id="welcome-title">Turn any 3D model into a real pipe &amp; dowel frame</h2>
+              <p class="welcome-sub">3D-print labeled vertex connectors and cut hardware-store pipes or dowels to exact compensated lengths—100% locally in your browser.</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-welcome-close" aria-label="Close welcome dialog">✕</button>
+          </div>
+
+          <div class="welcome-steps">
+            <div class="welcome-step">
+              <strong>1. Upload 3D Model</strong>
+              Drop any low-poly <code>.STL</code> or <code>.OBJ</code> (or simplify dense models automatically).
+            </div>
+            <div class="welcome-step">
+              <strong>2. Pick Pipe &amp; Edit</strong>
+              Choose PVC, dowels, or square tubing—and click <em>Edit Hubs</em> to make doorways/openings.
+            </div>
+            <div class="welcome-step">
+              <strong>3. Print &amp; Build</strong>
+              Export labeled STLs/3MFs plus an optimal low-waste cut list &amp; assembly guide.
+            </div>
+          </div>
+
+          <button type="button" class="welcome-dropzone" id="btn-welcome-upload">
+            <span class="welcome-dropzone-cta">${uploadSvg}<span>Upload Your 3D Model (.STL / .OBJ)</span></span>
+            <span class="welcome-dropzone-hint">Click to browse or drag &amp; drop a file anywhere on the page · Nothing is uploaded to a server</span>
+          </button>
+
+          <div class="welcome-samples-label">Or try a ready-made example frame</div>
+          <div class="welcome-samples">
+            ${welcomeSampleBtns}
+          </div>
+
+          <div class="welcome-footer">
+            <span>Tip: Hover any <strong>?</strong> badge in the sidebar for plain-English help.</span>
+            <button type="button" class="btn btn-sm" id="btn-welcome-explore">Explore Loaded Dome &rarr;</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Material Fit Clearance Guide Modal -->
+      <div class="welcome-backdrop" id="clearance-modal" role="dialog" aria-modal="true" aria-labelledby="clearance-title">
+        <div class="guide-card">
+          <div class="welcome-header" style="margin-bottom:8px;">
+            <div>
+              <h2 class="welcome-title" id="clearance-title" style="font-size:16.5px;">Pipe &amp; Dowel Fit Clearance Guide</h2>
+              <p class="welcome-sub" style="font-size:12px;">Clearance is the extra gap (mm) added between your tube and the 3D-printed socket to account for printer shrinkage and material tolerances.</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-clearance-close" aria-label="Close clearance guide">✕</button>
+          </div>
+
+          <table class="guide-table">
+            <thead>
+              <tr>
+                <th>Material / Stock</th>
+                <th>Recommended</th>
+                <th>Feel &amp; Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Carbon / Precision Aluminum</strong></td>
+                <td class="mono">0.20 – 0.25 mm</td>
+                <td>Very consistent diameter; snug press-fit.</td>
+              </tr>
+              <tr>
+                <td><strong>PVC Pipe / EMT Conduit</strong></td>
+                <td class="mono">0.25 – 0.35 mm</td>
+                <td><strong>0.30 mm</strong> default with 4 Grip Ribs is ideal.</td>
+              </tr>
+              <tr>
+                <td><strong>Wooden Dowels / Wood Strips</strong></td>
+                <td class="mono">0.35 – 0.50 mm</td>
+                <td>Wood varies with humidity &amp; grain; go slightly looser.</td>
+              </tr>
+              <tr>
+                <td><strong>Permanent Glue / Epoxy</strong></td>
+                <td class="mono">+0.10 mm extra</td>
+                <td>Leaves thin space for adhesive without binding.</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div class="hint-text" style="margin-bottom:6px;color:var(--ink-secondary);"><strong>Quick-apply a recommended value:</strong></div>
+          <div class="guide-preset-row">
+            <button type="button" class="btn btn-sm" data-apply-clearance="0.25">0.25 mm (Metal/Carbon)</button>
+            <button type="button" class="btn btn-sm" data-apply-clearance="0.30">0.30 mm (PVC Default)</button>
+            <button type="button" class="btn btn-sm" data-apply-clearance="0.40">0.40 mm (Wood Dowel)</button>
+            <button type="button" class="btn btn-sm" data-apply-clearance="0.50">0.50 mm (Easy / Glue)</button>
+          </div>
+
+          <div class="welcome-footer" style="margin-top:8px;">
+            <span>Unsure about your printer? Print a 10-min 5-size test strip first.</span>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-guide-fit-strip">Preview Fit Strip</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Floating Smart Tooltip Popover -->
+      <div class="help-popover" id="help-popover" role="tooltip"></div>
+
       <div class="drop-overlay" id="drop-overlay">
         <div class="drop-card">
           <h2>Drop 3D Model (.STL or .OBJ)</h2>
@@ -535,8 +727,23 @@ class StrutHubApp {
   private mountViewports(): void {
     const assemblyContainer = document.getElementById('assembly-canvas')!;
     this.assemblyView = new AssemblyViewport(assemblyContainer, {
-      onSelectConnector: (idx) => this.selectConnector(idx),
-      onSelectEdge: (idx) => this.selectEdge(idx),
+      onSelectConnector: (idx) => {
+        if (this.editMode) {
+          this.removeConnectorByIndex(idx);
+        } else {
+          this.selectConnector(idx);
+        }
+      },
+      onSelectEdge: (idx) => {
+        if (!this.editMode) {
+          this.selectEdge(idx);
+        }
+      },
+      onRestoreVertex: (rawVertexIdx) => {
+        if (this.editMode) {
+          this.restoreVertex(rawVertexIdx);
+        }
+      },
     });
 
     const connectorContainer = document.getElementById('connector-canvas')!;
@@ -545,22 +752,131 @@ class StrutHubApp {
 
   private bindEvents(): void {
     const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    document.getElementById('btn-upload')!.addEventListener('click', () => fileInput.click());
-    fileInput.addEventListener('change', async () => {
-      const f = fileInput.files?.[0];
-      if (!f) return;
+    const welcomeModal = document.getElementById('welcome-modal')!;
+    const clearanceModal = document.getElementById('clearance-modal')!;
+    const closeWelcome = () => welcomeModal.classList.remove('visible');
+    const closeClearance = () => clearanceModal.classList.remove('visible');
+
+    const loadUploadedFile = async (f: File) => {
+      closeWelcome();
       const buf = await f.arrayBuffer();
       this.rawFileBytes = new Uint8Array(buf);
       this.currentModelName = f.name;
       this.prepParams.target_triangles = 0;
       (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
       document.getElementById('val-decimate')!.textContent = 'Full';
+      this.clearExcludedVertices(false);
       await this.runPrepAndSolve(true);
+    };
+
+    document.getElementById('btn-upload')!.addEventListener('click', () => fileInput.click());
+    document.getElementById('btn-welcome-upload')!.addEventListener('click', () => fileInput.click());
+    document.getElementById('btn-open-welcome')!.addEventListener('click', () => {
+      welcomeModal.classList.add('visible');
+    });
+    document.getElementById('btn-welcome-close')!.addEventListener('click', closeWelcome);
+    document.getElementById('btn-welcome-explore')!.addEventListener('click', closeWelcome);
+    welcomeModal.addEventListener('click', (e) => {
+      if (e.target === welcomeModal) closeWelcome();
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-welcome-sample]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.dataset.welcomeSample!;
+        (document.getElementById('sample-select') as HTMLSelectElement).value = sid;
+        closeWelcome();
+        void this.loadSample(sid);
+      });
+    });
+
+    // Material Clearance Guide modal
+    document.getElementById('btn-clearance-guide')!.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      clearanceModal.classList.add('visible');
+    });
+    document.getElementById('btn-clearance-close')!.addEventListener('click', closeClearance);
+    clearanceModal.addEventListener('click', (e) => {
+      if (e.target === clearanceModal) closeClearance();
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-apply-clearance]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = parseFloat(btn.dataset.applyClearance!);
+        if (!Number.isFinite(v)) return;
+        this.frameParams.fit_clearance_mm = v;
+        (document.getElementById('in-clear') as HTMLInputElement).value = v.toFixed(2);
+        closeClearance();
+        this.scheduleSolve();
+      });
+    });
+    document.getElementById('btn-guide-fit-strip')!.addEventListener('click', () => {
+      closeClearance();
+      void this.previewFitGauge();
+    });
+
+    // Global Escape key closes modals or exits Edit Mode
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (clearanceModal.classList.contains('visible')) {
+          closeClearance();
+        } else if (welcomeModal.classList.contains('visible')) {
+          closeWelcome();
+        } else if (this.editMode) {
+          this.setEditMode(false);
+        }
+      }
+    });
+
+    // Smart fixed-position floating tooltip popover for all `?` help badges
+    const popover = document.getElementById('help-popover')!;
+    const showHelp = (anchor: HTMLElement) => {
+      const text = anchor.dataset.help;
+      if (!text) return;
+      popover.textContent = text;
+      popover.classList.add('visible');
+      const rect = anchor.getBoundingClientRect();
+      const pw = popover.offsetWidth || 260;
+      const ph = popover.offsetHeight || 70;
+      let left = rect.right + 10;
+      if (left + pw > window.innerWidth - 12) {
+        left = Math.max(12, rect.left - pw - 10);
+      }
+      let top = rect.top - 8;
+      if (top + ph > window.innerHeight - 12) {
+        top = Math.max(12, window.innerHeight - ph - 12);
+      }
+      popover.style.left = `${Math.round(left)}px`;
+      popover.style.top = `${Math.round(top)}px`;
+    };
+    const hideHelp = () => popover.classList.remove('visible');
+
+    document.querySelectorAll<HTMLElement>('.help-dot[data-help]').forEach((el) => {
+      el.addEventListener('mouseenter', () => showHelp(el));
+      el.addEventListener('mouseleave', hideHelp);
+      el.addEventListener('focus', () => showHelp(el));
+      el.addEventListener('blur', hideHelp);
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showHelp(el);
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!(e.target instanceof HTMLElement) || !e.target.closest('.help-dot')) {
+        hideHelp();
+      }
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const f = fileInput.files?.[0];
+      if (!f) return;
+      await loadUploadedFile(f);
       fileInput.value = '';
     });
 
     const sampleSel = document.getElementById('sample-select') as HTMLSelectElement;
     sampleSel.addEventListener('change', () => {
+      closeWelcome();
       void this.loadSample(sampleSel.value);
     });
 
@@ -583,13 +899,7 @@ class StrutHubApp {
       dropOverlay.classList.remove('visible');
       const f = e.dataTransfer?.files?.[0];
       if (!f) return;
-      const buf = await f.arrayBuffer();
-      this.rawFileBytes = new Uint8Array(buf);
-      this.currentModelName = f.name;
-      this.prepParams.target_triangles = 0;
-      (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
-      document.getElementById('val-decimate')!.textContent = 'Full';
-      await this.runPrepAndSolve(true);
+      await loadUploadedFile(f);
     });
 
     // Mesh Prep sliders
@@ -770,16 +1080,33 @@ class StrutHubApp {
     const togBuildOrder = document.getElementById('tog-build-order')!;
     togBuildOrder.addEventListener('click', () => {
       const active = togBuildOrder.classList.toggle('active');
+      if (active && this.editMode) {
+        this.setEditMode(false);
+      }
       const scrubber = document.getElementById('assembly-scrubber')!;
       const hint = document.getElementById('viewport-hint')!;
       scrubber.classList.toggle('hidden', !active);
-      hint.classList.toggle('hidden', active);
+      hint.classList.toggle('hidden', active || this.editMode);
       this.stopAssemblyPlayback();
       if (active) {
         this.setAssemblyStep(1);
       } else {
         this.setAssemblyStep(null);
       }
+    });
+
+    const togEditFrame = document.getElementById('tog-edit-frame')!;
+    togEditFrame.addEventListener('click', () => {
+      this.setEditMode(!this.editMode);
+    });
+    document.getElementById('btn-edit-done')!.addEventListener('click', () => {
+      this.setEditMode(false);
+    });
+    document.getElementById('btn-edit-undo')!.addEventListener('click', () => {
+      this.undoLastRemoval();
+    });
+    document.getElementById('btn-edit-restore-all')!.addEventListener('click', () => {
+      this.clearExcludedVertices(true);
     });
 
     document.getElementById('btn-fit-cam')!.addEventListener('click', () => {
@@ -840,6 +1167,9 @@ class StrutHubApp {
       if (!this.frame) return;
       const n = this.frame.connectors.length;
       this.selectConnector((this.selectedConnectorIdx + 1) % n);
+    });
+    document.getElementById('btn-remove-selected-hub')!.addEventListener('click', () => {
+      this.removeConnectorByIndex(this.selectedConnectorIdx);
     });
 
     let wire = false;
@@ -1015,8 +1345,108 @@ class StrutHubApp {
     });
   }
 
+  private setEditMode(enabled: boolean): void {
+    this.editMode = enabled;
+    const togEdit = document.getElementById('tog-edit-frame')!;
+    const editBar = document.getElementById('edit-frame-bar')!;
+    const hint = document.getElementById('viewport-hint')!;
+    const togBuild = document.getElementById('tog-build-order')!;
+    const scrubber = document.getElementById('assembly-scrubber')!;
+
+    if (enabled && togBuild.classList.contains('active')) {
+      togBuild.classList.remove('active');
+      scrubber.classList.add('hidden');
+      this.stopAssemblyPlayback();
+      this.setAssemblyStep(null);
+    }
+
+    togEdit.classList.toggle('edit-active', enabled);
+    editBar.classList.toggle('hidden', !enabled);
+    hint.classList.toggle('hidden', enabled || togBuild.classList.contains('active'));
+    this.assemblyView.setEditMode(enabled);
+    this.syncEditModeUi();
+  }
+
+  private syncEditModeUi(): void {
+    const count = this.frameParams.excluded_vertices.length;
+    const pill = document.getElementById('edit-removed-pill');
+    if (pill) {
+      pill.textContent = `${count} removed`;
+    }
+    const btnUndo = document.getElementById('btn-edit-undo') as HTMLButtonElement | null;
+    const btnRestore = document.getElementById('btn-edit-restore-all') as HTMLButtonElement | null;
+    if (btnUndo) btnUndo.disabled = this.undoRemovedStack.length === 0;
+    if (btnRestore) btnRestore.disabled = count === 0;
+
+    const btnRem = document.getElementById('btn-remove-selected-hub') as HTMLButtonElement | null;
+    if (btnRem && this.frame) {
+      btnRem.disabled = this.frame.connectors.length <= 2;
+    }
+
+    const hint = document.getElementById('viewport-hint');
+    if (hint) {
+      hint.innerHTML =
+        count > 0
+          ? `<strong>${count} hub${count > 1 ? 's' : ''} removed</strong> (opening created) · Click <strong>Edit Hubs</strong> to undo or restore`
+          : `Click any hub to inspect · Drag to orbit · Use <strong>Edit Hubs</strong> to remove connectors &amp; make openings`;
+    }
+  }
+
+  private removeConnectorByIndex(connIdx: number): void {
+    if (!this.frame || !this.graph) return;
+    const conn = this.frame.connectors[connIdx];
+    if (!conn || conn.source_vertex_indices.length === 0) return;
+
+    const candidate = new Set(this.frameParams.excluded_vertices);
+    for (const vi of conn.source_vertex_indices) {
+      candidate.add(vi);
+    }
+    // Guardrail: ensure at least 1 edge survives before removing
+    const remainingEdges = this.graph.edges.filter(([u, v]) => !candidate.has(u) && !candidate.has(v));
+    if (remainingEdges.length === 0) {
+      this.renderErrorBanner('Cannot remove this hub — at least one strut must remain in the frame.');
+      return;
+    }
+
+    this.undoRemovedStack.push([...this.frameParams.excluded_vertices]);
+    this.frameParams.excluded_vertices = Array.from(candidate);
+    this.syncEditModeUi();
+    void this.runSolveOnly(false);
+  }
+
+  private restoreVertex(rawVertexIdx: number): void {
+    if (!this.frameParams.excluded_vertices.includes(rawVertexIdx)) return;
+    this.undoRemovedStack.push([...this.frameParams.excluded_vertices]);
+    this.frameParams.excluded_vertices = this.frameParams.excluded_vertices.filter(
+      (v) => v !== rawVertexIdx,
+    );
+    this.syncEditModeUi();
+    void this.runSolveOnly(false);
+  }
+
+  private undoLastRemoval(): void {
+    const prev = this.undoRemovedStack.pop();
+    if (!prev) return;
+    this.frameParams.excluded_vertices = prev;
+    this.syncEditModeUi();
+    void this.runSolveOnly(false);
+  }
+
+  private clearExcludedVertices(reSolve: boolean): void {
+    if (this.frameParams.excluded_vertices.length === 0 && this.undoRemovedStack.length === 0) {
+      return;
+    }
+    this.frameParams.excluded_vertices = [];
+    this.undoRemovedStack = [];
+    this.syncEditModeUi();
+    if (reSolve) {
+      void this.runSolveOnly(false);
+    }
+  }
+
   private async loadSample(sampleId: string): Promise<void> {
     this.stopAssemblyPlayback();
+    this.clearExcludedVertices(false);
     const meta = SAMPLE_MODELS.find((s) => s.id === sampleId);
     if (meta) {
       this.frameParams.target_size_mm = meta.targetSizeMm;
@@ -1056,6 +1486,7 @@ class StrutHubApp {
   private async runPrepAndSolve(refitCamera: boolean): Promise<void> {
     if (!this.rawFileBytes) return;
     try {
+      this.clearExcludedVertices(false);
       this.graph = await this.pool.analyzeMesh(
         this.rawFileBytes,
         this.currentModelName,
@@ -1120,6 +1551,7 @@ class StrutHubApp {
       this.renderTemplateSummary();
       this.renderCutListAndStock();
       this.selectConnector(this.selectedConnectorIdx);
+      this.syncEditModeUi();
     } catch (err) {
       this.renderErrorBanner(String(err));
     }

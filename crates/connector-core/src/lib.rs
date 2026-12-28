@@ -382,6 +382,7 @@ mod tests {
             outward_normal: [0.0, 0.0, 1.0],
             bridge_nodes: vec![[0.0; 3]],
             bridge_segments: Vec::new(),
+            source_vertex_indices: vec![idx],
             branches: dirs
                 .iter()
                 .enumerate()
@@ -815,5 +816,44 @@ mod tests {
         assert_eq!(plan_3.len(), 2);
         let placed_3: usize = plan_3.iter().map(|b| b.edge_ids.len()).sum();
         assert_eq!(placed_3, 3);
+    }
+
+    #[test]
+    fn test_excluding_vertices_creates_opening_and_preserves_scale() {
+        let stl = generate_sample_stl("pyramid").unwrap();
+        let raw = parse_mesh(&stl, "pyramid.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 2.0);
+
+        let base_params = FrameParams {
+            target_size_mm: 1200.0,
+            ..FrameParams::default()
+        };
+        let full = solve_frame(&graph, &base_params).unwrap();
+        assert_eq!(full.connectors.len(), 5);
+        assert_eq!(full.edges.len(), 8);
+
+        // Remove the top apex hub (highest Z connector)
+        let apex = full
+            .connectors
+            .iter()
+            .max_by(|a, b| a.position[2].partial_cmp(&b.position[2]).unwrap())
+            .unwrap();
+        let apex_raw = apex.source_vertex_indices[0];
+
+        let mut open_params = base_params.clone();
+        open_params.excluded_vertices = vec![apex_raw];
+        let opened = solve_frame(&graph, &open_params).unwrap();
+
+        assert_eq!(opened.connectors.len(), 4, "Removing apex leaves 4 base corners");
+        assert_eq!(opened.edges.len(), 4, "Removing apex drops all 4 slant edges");
+        // Verify physical base edge length stays locked at 1200 mm (scale did NOT jump!)
+        for e in &opened.edges {
+            assert!(
+                (e.raw_length_mm - 1200.0).abs() < 1.0,
+                "Base edge length should stay 1200 mm after removing apex, got {}",
+                e.raw_length_mm
+            );
+        }
     }
 }

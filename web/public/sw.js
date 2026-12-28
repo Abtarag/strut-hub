@@ -1,9 +1,12 @@
-const CACHE_NAME = 'struthub-offline-v3';
+const CACHE_NAME = 'struthub-offline-v4';
+const IS_LOCALHOST = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1';
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './index.html', './manifest.json'])),
-  );
+  if (!IS_LOCALHOST) {
+    event.waitUntil(
+      caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './index.html', './manifest.json'])),
+    );
+  }
   self.skipWaiting();
 });
 
@@ -12,13 +15,19 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-      ),
+        Promise.all(
+          keys
+            .filter((k) => IS_LOCALHOST || k !== CACHE_NAME)
+            .map((k) => caches.delete(k)),
+        ),
+      )
+      .then(() => (IS_LOCALHOST ? self.registration.unregister() : undefined)),
   );
   self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
+  if (IS_LOCALHOST) return;
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);

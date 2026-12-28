@@ -5,6 +5,7 @@ import type { FrameParams, PreparedGraph, SolvedFrame } from '../types';
 export interface AssemblySelectionCallbacks {
   onSelectConnector: (connectorIdx: number) => void;
   onSelectEdge: (edgeIdx: number) => void;
+  onRestoreVertex?: (rawVertexIdx: number) => void;
 }
 
 const COLOR_STRUT_OK = 0x3b6c9c;
@@ -36,12 +37,14 @@ export class AssemblyViewport {
   private ghostGroup = new THREE.Group();
   private labelGroup = new THREE.Group();
   private stabilityGroup = new THREE.Group();
+  private removedGroup = new THREE.Group();
   private gridHelper: THREE.GridHelper | null = null;
 
   private strutMeshes: THREE.Mesh[] = [];
   private connectorGroups: THREE.Group[] = [];
   private labelSprites: THREE.Sprite[] = [];
   private pickables: THREE.Object3D[] = [];
+  private removedPickables: THREE.Object3D[] = [];
 
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2();
@@ -57,6 +60,7 @@ export class AssemblyViewport {
   private showLabels = true;
   private showXray = false;
   private showStability = false;
+  private editMode = false;
 
   constructor(container: HTMLElement, callbacks: AssemblySelectionCallbacks) {
     this.container = container;
@@ -96,6 +100,7 @@ export class AssemblyViewport {
     this.scene.add(this.ghostGroup);
     this.scene.add(this.stabilityGroup);
     this.scene.add(this.rootGroup);
+    this.scene.add(this.removedGroup);
     this.scene.add(this.labelGroup);
 
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
@@ -135,11 +140,16 @@ export class AssemblyViewport {
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObjects(this.pickables, false);
+    const targets = this.editMode
+      ? [...this.pickables, ...this.removedPickables]
+      : this.pickables;
+    const hits = this.raycaster.intersectObjects(targets, false);
     if (hits.length === 0) return;
 
     const hitData = hits[0].object.userData;
-    if (hitData.kind === 'connector') {
+    if (hitData.kind === 'removed_vertex') {
+      this.callbacks.onRestoreVertex?.(hitData.vertexIndex as number);
+    } else if (hitData.kind === 'connector') {
       this.setSelection(hitData.index as number, null);
       this.callbacks.onSelectConnector(hitData.index as number);
     } else if (hitData.kind === 'edge') {
@@ -147,6 +157,12 @@ export class AssemblyViewport {
       this.callbacks.onSelectEdge(hitData.index as number);
     }
   };
+
+  setEditMode(enabled: boolean): void {
+    this.editMode = enabled;
+    this.removedGroup.visible = enabled;
+    this.renderer.domElement.style.cursor = enabled ? 'crosshair' : 'grab';
+  }
 
   setDisplayOptions(opts: {
     ghost?: boolean;
@@ -202,8 +218,9 @@ export class AssemblyViewport {
     this.gridHelper.position.y = -0.5;
     this.scene.add(this.gridHelper);
 
-    // 2. Translucent ghost original surface
-    if (graph.triangles.length > 0 && graph.vertices.length > 0) {
+    // 2. Translucent ghost original surface (opening up faces touching removed hubs!)
+    const excludedSet = new Set(params.excluded_vertices ?? []);
+    if (graph.vertices.length > 0) {
       let bminX = Infinity, bminY = Infinity, bminZ = Infinity;
       let bmaxX = -Infinity, bmaxY = -Infinity, bmaxZ = -Infinity;
       for (const v of graph.vertices) {
@@ -219,34 +236,63 @@ export class AssemblyViewport {
       const cx = (bminX + bmaxX) * 0.5;
       const cy = (bminY + bmaxY) * 0.5;
 
-      const posArr = new Float32Array(graph.triangles.length * 9);
-      for (let i = 0; i < graph.triangles.length; i++) {
-        const tri = graph.triangles[i];
-        for (let k = 0; k < 3; k++) {
-          const rv = graph.vertices[tri[k]];
-          const sx = (rv[0] - cx) * scale;
-          const sy = (rv[1] - cy) * scale;
-          const sz = (rv[2] - bminZ) * scale;
-          const pt = toScene([sx, sy, sz]);
-          posArr[i * 9 + k * 3] = pt.x;
-          posArr[i * 9 + k * 3 + 1] = pt.y;
-          posArr[i * 9 + k * 3 + 2] = pt.z;
+      if (graph.triangles.length > 0) {
+        const activeTris = graph.triangles.filter(
+          (tri) => !excludedSet.has(tri[0]) && !excludedSet.has(tri[1]) && !excludedSet.has(tri[2]),
+        );
+        if (activeTris.length > 0) {
+          const posArr = new Float32Array(activeTris.length * 9);
+          for (let i = 0; i < activeTris.length; i++) {
+            const tri = activeTris[i];
+            for (let k = 0; k < 3; k++) {
+              const rv = graph.vertices[tri[k]];
+              const sx = (rv[0] - cx) * scale;
+              const sy = (rv[1] - cy) * scale;
+              const sz = (rv[2] - bminZ) * scale;
+              const pt = toScene([sx, sy, sz]);
+              posArr[i * 9 + k * 3] = pt.x;
+              posArr[i * 9 + k * 3 + 1] = pt.y;
+              posArr[i * 9 + k * 3 + 2] = pt.z;
+            }
+          }
+          const ghostGeo = new THREE.BufferGeometry();
+          ghostGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+          ghostGeo.computeVertexNormals();
+          const ghostMat = new THREE.MeshStandardMaterial({
+            color: 0xffffff,
+            roughness: 0.9,
+            metalness: 0.0,
+            transparent: true,
+            opacity: 0.25,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          this.ghostGroup.add(new THREE.Mesh(ghostGeo, ghostMat));
+        }
+        this.ghostGroup.visible = this.showGhostMesh;
+      }
+
+      // Render clickable ghosted restore markers at removed vertex locations (visible in Edit Mode)
+      if (excludedSet.size > 0) {
+        const markerGeo = new THREE.SphereGeometry(Math.max(sleeveR * 1.45, maxDim * 0.018), 16, 12);
+        const markerMat = new THREE.MeshBasicMaterial({
+          color: 0xc22e2e,
+          transparent: true,
+          opacity: 0.34,
+          wireframe: true,
+        });
+        for (const vi of excludedSet) {
+          const rv = graph.vertices[vi];
+          if (!rv) continue;
+          const pt = toScene([(rv[0] - cx) * scale, (rv[1] - cy) * scale, (rv[2] - bminZ) * scale]);
+          const orb = new THREE.Mesh(markerGeo, markerMat.clone());
+          orb.position.copy(pt);
+          orb.userData = { kind: 'removed_vertex', vertexIndex: vi };
+          this.removedGroup.add(orb);
+          this.removedPickables.push(orb);
         }
       }
-      const ghostGeo = new THREE.BufferGeometry();
-      ghostGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-      ghostGeo.computeVertexNormals();
-      const ghostMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.9,
-        metalness: 0.0,
-        transparent: true,
-        opacity: 0.25,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      this.ghostGroup.add(new THREE.Mesh(ghostGeo, ghostMat));
-      this.ghostGroup.visible = this.showGhostMesh;
+      this.removedGroup.visible = this.editMode;
     }
 
     // 3. Build Ground Support Polygon & Center-of-Mass Plumb-Line Overlay
@@ -669,6 +715,7 @@ export class AssemblyViewport {
     disposeGroup(this.ghostGroup);
     disposeGroup(this.labelGroup);
     disposeGroup(this.stabilityGroup);
+    disposeGroup(this.removedGroup);
 
     if (this.gridHelper) {
       this.scene.remove(this.gridHelper);
@@ -680,6 +727,7 @@ export class AssemblyViewport {
     this.connectorGroups = [];
     this.labelSprites = [];
     this.pickables = [];
+    this.removedPickables = [];
   }
 
   dispose(): void {
