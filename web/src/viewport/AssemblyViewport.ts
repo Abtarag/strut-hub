@@ -85,6 +85,8 @@ export class AssemblyViewport {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.maxDistance = 25000;
+    this.controls.autoRotate = true;
+    this.controls.autoRotateSpeed = 0.85;
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d3c8, 1.05);
     this.scene.add(hemi);
@@ -112,6 +114,10 @@ export class AssemblyViewport {
     this.animate();
   }
 
+  setAutoRotate(enabled: boolean): void {
+    this.controls.autoRotate = enabled;
+  }
+
   private resize(): void {
     const w = Math.max(this.container.clientWidth, 1);
     const h = Math.max(this.container.clientHeight, 1);
@@ -127,6 +133,7 @@ export class AssemblyViewport {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    this.controls.autoRotate = false;
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
   };
 

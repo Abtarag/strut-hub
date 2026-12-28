@@ -95,14 +95,11 @@ class StrutHubApp {
     const sampleOptions = SAMPLE_MODELS.map(
       (s) => `<option value="${s.id}">${s.label}</option>`,
     ).join('');
-    const welcomeSampleBtns = SAMPLE_MODELS.map(
-      (s) => `<button type="button" class="sample-pick-btn" data-welcome-sample="${s.id}">${s.label}</button>`,
-    ).join('');
     const presetOptions =
       TUBE_PRESETS.map((p) => `<option value="${p.id}">${p.name}</option>`).join('') +
       `<option value="custom">Custom Dimensions…</option>`;
     const chevronSvg = `<svg class="accordion-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 4 10 8 6 12"/></svg>`;
-    const uploadSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+    const uploadSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
     const helpDot = (tip: string) =>
       `<button type="button" class="help-dot" data-help="${tip.replace(/"/g, '&quot;')}" aria-label="More info">?</button>`;
 
@@ -127,7 +124,6 @@ class StrutHubApp {
             <select id="sample-select" class="select-compact" aria-label="Sample 3D Models">
               ${sampleOptions}
             </select>
-            <button id="btn-open-welcome" class="btn btn-sm" title="Open Quick-Start & Upload picker" style="padding:0 7px;">Start</button>
           </div>
         </div>
 
@@ -150,6 +146,14 @@ class StrutHubApp {
 
       <main class="workbench">
         <aside class="sidebar-left">
+          <div class="sidebar-upload-wrap">
+            <button type="button" id="btn-sidebar-upload" class="sidebar-upload-btn" title="Click or drag &amp; drop a 3D file anywhere">
+              ${uploadSvg}
+              <span>Upload 3D Model</span>
+              <span class="sidebar-upload-ext">.STL / .OBJ</span>
+            </button>
+          </div>
+
           <section class="panel-section">
             <div class="section-header">
               <h2 class="section-title">Frame &amp; Pipe Material</h2>
@@ -427,8 +431,79 @@ class StrutHubApp {
           </section>
         </aside>
 
-        <section class="viewport-stage">
+        <section class="viewport-stage intro-active" id="viewport-stage">
           <div class="viewport-canvas" id="assembly-canvas"></div>
+
+          <div class="intro-overlay" id="intro-overlay" aria-label="StrutHub overview — click anywhere to explore">
+            <div class="intro-top-strip">
+              <div class="intro-headline">
+                <span>3D Model</span>
+                <span class="intro-arrow">→</span>
+                <span>Cut Pipes</span>
+                <span class="intro-arrow">+</span>
+                <span class="hl-accent">3D-Printed Hubs</span>
+              </div>
+              <div class="intro-diagram" aria-hidden="true">
+                <span class="intro-node">
+                  <svg width="24" height="24" viewBox="0 0 28 28" fill="none">
+                    <polygon points="14,3 24,9 24,19 14,25 4,19 4,9" fill="#f1efe9" stroke="#191b1f" stroke-width="1.7" stroke-linejoin="round"/>
+                    <polyline points="4,9 14,15 24,9" stroke="#191b1f" stroke-width="1.4" stroke-linejoin="round"/>
+                    <line x1="14" y1="15" x2="14" y2="25" stroke="#191b1f" stroke-width="1.4"/>
+                    <line x1="14" y1="3" x2="14" y2="15" stroke="#8b909a" stroke-width="1.1" stroke-dasharray="2 2"/>
+                  </svg>
+                  STL / OBJ
+                </span>
+                <span class="intro-arrow">→</span>
+                <span class="intro-node">
+                  <svg width="28" height="24" viewBox="0 0 32 24" fill="none">
+                    <line x1="4" y1="6" x2="28" y2="6" stroke="#8b909a" stroke-width="1.1"/>
+                    <line x1="4" y1="4" x2="4" y2="8" stroke="#8b909a" stroke-width="1.2"/>
+                    <line x1="28" y1="4" x2="28" y2="8" stroke="#8b909a" stroke-width="1.2"/>
+                    <rect x="4" y="11" width="24" height="7" rx="3.5" fill="#26619c" stroke="#1b4875" stroke-width="1.3"/>
+                    <ellipse cx="26.2" cy="14.5" rx="1.6" ry="3.1" fill="#8bb7e3"/>
+                  </svg>
+                  Cut List
+                </span>
+                <span class="intro-arrow">+</span>
+                <span class="intro-node">
+                  <svg width="24" height="24" viewBox="0 0 28 28" fill="none">
+                    <line x1="14" y1="14" x2="14" y2="4" stroke="#d4551f" stroke-width="4.5" stroke-linecap="round"/>
+                    <line x1="14" y1="14" x2="22.8" y2="19.5" stroke="#d4551f" stroke-width="4.5" stroke-linecap="round"/>
+                    <line x1="14" y1="14" x2="5.2" y2="19.5" stroke="#d4551f" stroke-width="4.5" stroke-linecap="round"/>
+                    <circle cx="14" cy="14" r="4.5" fill="#b84616"/>
+                    <circle cx="14" cy="4" r="1.4" fill="#fff"/>
+                    <circle cx="22.8" cy="19.5" r="1.4" fill="#fff"/>
+                    <circle cx="5.2" cy="19.5" r="1.4" fill="#fff"/>
+                  </svg>
+                  Labeled Hubs
+                </span>
+              </div>
+            </div>
+
+            <div class="intro-callouts" aria-hidden="true">
+              <div class="intro-callout callout-left">
+                <span class="dot" style="background:#56a0eb;"></span>
+                Cut-to-length pipes
+              </div>
+              <div class="intro-callout callout-right">
+                <span class="dot" style="background:#f27744;"></span>
+                3D-printed labeled hubs →
+              </div>
+            </div>
+
+            <div class="intro-bottom-dock">
+              <div class="intro-cta-row">
+                <button type="button" class="intro-upload-hero" id="btn-intro-upload">
+                  ${uploadSvg}
+                  <span>Upload .STL / .OBJ</span>
+                </button>
+                <button type="button" class="intro-sample-chip" data-intro-sample="pyramid">Pyramid</button>
+                <button type="button" class="intro-sample-chip" data-intro-sample="cube">Cube</button>
+                <button type="button" class="intro-sample-chip" data-intro-sample="faceted_vase">Lantern</button>
+              </div>
+              <div class="intro-dismiss-hint">Click anywhere to explore</div>
+            </div>
+          </div>
 
           <div class="viewport-overlay-top">
             <div class="viewport-toolbar">
@@ -602,49 +677,6 @@ class StrutHubApp {
         </aside>
       </main>
 
-      <!-- First-Time Welcome & Prominent Upload Modal -->
-      <div class="welcome-backdrop visible" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
-        <div class="welcome-card">
-          <div class="welcome-header">
-            <div>
-              <h2 class="welcome-title" id="welcome-title">Turn any 3D model into a real pipe &amp; dowel frame</h2>
-              <p class="welcome-sub">3D-print labeled vertex connectors and cut hardware-store pipes or dowels to exact compensated lengths—100% locally in your browser.</p>
-            </div>
-            <button type="button" class="btn btn-sm" id="btn-welcome-close" aria-label="Close welcome dialog">✕</button>
-          </div>
-
-          <div class="welcome-steps">
-            <div class="welcome-step">
-              <strong>1. Upload 3D Model</strong>
-              Drop any low-poly <code>.STL</code> or <code>.OBJ</code> (or simplify dense models automatically).
-            </div>
-            <div class="welcome-step">
-              <strong>2. Pick Pipe &amp; Edit</strong>
-              Choose PVC, dowels, or square tubing—and click <em>Edit Hubs</em> to make doorways/openings.
-            </div>
-            <div class="welcome-step">
-              <strong>3. Print &amp; Build</strong>
-              Export labeled STLs/3MFs plus an optimal low-waste cut list &amp; assembly guide.
-            </div>
-          </div>
-
-          <button type="button" class="welcome-dropzone" id="btn-welcome-upload">
-            <span class="welcome-dropzone-cta">${uploadSvg}<span>Upload Your 3D Model (.STL / .OBJ)</span></span>
-            <span class="welcome-dropzone-hint">Click to browse or drag &amp; drop a file anywhere on the page · Nothing is uploaded to a server</span>
-          </button>
-
-          <div class="welcome-samples-label">Or try a ready-made example frame</div>
-          <div class="welcome-samples">
-            ${welcomeSampleBtns}
-          </div>
-
-          <div class="welcome-footer">
-            <span>Tip: Hover any <strong>?</strong> badge in the sidebar for plain-English help.</span>
-            <button type="button" class="btn btn-sm" id="btn-welcome-explore">Explore Loaded Dome &rarr;</button>
-          </div>
-        </div>
-      </div>
-
       <!-- Material Fit Clearance Guide Modal -->
       <div class="welcome-backdrop" id="clearance-modal" role="dialog" aria-modal="true" aria-labelledby="clearance-title">
         <div class="guide-card">
@@ -752,13 +784,22 @@ class StrutHubApp {
 
   private bindEvents(): void {
     const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    const welcomeModal = document.getElementById('welcome-modal')!;
+    const viewportStage = document.getElementById('viewport-stage')!;
+    const introOverlay = document.getElementById('intro-overlay')!;
     const clearanceModal = document.getElementById('clearance-modal')!;
-    const closeWelcome = () => welcomeModal.classList.remove('visible');
     const closeClearance = () => clearanceModal.classList.remove('visible');
 
+    let introDismissed = false;
+    const dismissIntro = () => {
+      if (introDismissed) return;
+      introDismissed = true;
+      introOverlay.classList.add('dismissed');
+      viewportStage.classList.remove('intro-active');
+      this.assemblyView.setAutoRotate(false);
+    };
+
     const loadUploadedFile = async (f: File) => {
-      closeWelcome();
+      dismissIntro();
       const buf = await f.arrayBuffer();
       this.rawFileBytes = new Uint8Array(buf);
       this.currentModelName = f.name;
@@ -769,22 +810,34 @@ class StrutHubApp {
       await this.runPrepAndSolve(true);
     };
 
-    document.getElementById('btn-upload')!.addEventListener('click', () => fileInput.click());
-    document.getElementById('btn-welcome-upload')!.addEventListener('click', () => fileInput.click());
-    document.getElementById('btn-open-welcome')!.addEventListener('click', () => {
-      welcomeModal.classList.add('visible');
-    });
-    document.getElementById('btn-welcome-close')!.addEventListener('click', closeWelcome);
-    document.getElementById('btn-welcome-explore')!.addEventListener('click', closeWelcome);
-    welcomeModal.addEventListener('click', (e) => {
-      if (e.target === welcomeModal) closeWelcome();
+    const triggerUpload = () => {
+      dismissIntro();
+      fileInput.click();
+    };
+
+    document.getElementById('btn-upload')!.addEventListener('click', triggerUpload);
+    document.getElementById('btn-sidebar-upload')!.addEventListener('click', triggerUpload);
+    document.getElementById('btn-intro-upload')!.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerUpload();
     });
 
-    document.querySelectorAll<HTMLButtonElement>('[data-welcome-sample]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sid = btn.dataset.welcomeSample!;
+    // Clicking anywhere on the floating intro overlay smoothly fades it out
+    introOverlay.addEventListener('click', () => {
+      dismissIntro();
+    });
+
+    // Interacting with any sidebar or topbar control also gently clears the intro overlay
+    document.querySelectorAll('.sidebar-left, .sidebar-right, .topbar').forEach((panel) => {
+      panel.addEventListener('pointerdown', () => dismissIntro(), { passive: true });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('[data-intro-sample]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.introSample!;
         (document.getElementById('sample-select') as HTMLSelectElement).value = sid;
-        closeWelcome();
+        dismissIntro();
         void this.loadSample(sid);
       });
     });
@@ -793,6 +846,7 @@ class StrutHubApp {
     document.getElementById('btn-clearance-guide')!.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      dismissIntro();
       clearanceModal.classList.add('visible');
     });
     document.getElementById('btn-clearance-close')!.addEventListener('click', closeClearance);
@@ -814,13 +868,13 @@ class StrutHubApp {
       void this.previewFitGauge();
     });
 
-    // Global Escape key closes modals or exits Edit Mode
+    // Global Escape key closes modals, dismisses intro, or exits Edit Mode
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (clearanceModal.classList.contains('visible')) {
           closeClearance();
-        } else if (welcomeModal.classList.contains('visible')) {
-          closeWelcome();
+        } else if (!introDismissed) {
+          dismissIntro();
         } else if (this.editMode) {
           this.setEditMode(false);
         }
@@ -876,7 +930,7 @@ class StrutHubApp {
 
     const sampleSel = document.getElementById('sample-select') as HTMLSelectElement;
     sampleSel.addEventListener('change', () => {
-      closeWelcome();
+      dismissIntro();
       void this.loadSample(sampleSel.value);
     });
 
