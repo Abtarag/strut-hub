@@ -1,4 +1,4 @@
-const CACHE_NAME = 'struthub-offline-v2';
+const CACHE_NAME = 'struthub-offline-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -24,9 +24,15 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
+  // Network-first for HTML navigations so new builds/deploys always take effect immediately
+  const isNav =
+    req.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('.html');
+
+  if (isNav) {
+    event.respondWith(
+      fetch(req)
         .then((res) => {
           if (res && res.ok && res.type === 'basic') {
             const clone = res.clone();
@@ -34,8 +40,22 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => cached);
-      return cached || networkFetch;
+        .catch(() => caches.match(req)),
+    );
+    return;
+  }
+
+  // Cache-first for content-hashed static assets (/assets/*)
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      if (cached) return cached;
+      return fetch(req).then((res) => {
+        if (res && res.ok && res.type === 'basic') {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+        }
+        return res;
+      });
     }),
   );
 });

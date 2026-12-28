@@ -61,9 +61,9 @@ pub fn choose_voxel_size(sdf: &ConnectorSdf, override_mm: f32) -> f32 {
     let span = (sdf.bbox_max - sdf.bbox_min).length();
     // Aim for ~0.42–0.65 mm pitch depending on overall connector size, keeping stroke resolution crisp
     let target = (span / 160.0).clamp(0.38, 0.72);
-    // Never coarser than ~65% of the minimum debossed stroke half-width when labels are on
+    // Never coarser than ~0.44 mm when debossed labels are on so strokes stay razor-sharp
     if sdf.enable_labels {
-        target.min(0.50)
+        target.min(0.44)
     } else {
         target
     }

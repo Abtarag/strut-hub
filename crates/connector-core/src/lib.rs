@@ -606,6 +606,24 @@ mod tests {
                             );
                             z += 0.5;
                         }
+                        // Also verify collar rim around 360 deg has ZERO notch/slice carved into it!
+                        let rim_z = br.stop_offset - 2.0;
+                        if rim_z > 2.0 {
+                            for k in 0..8 {
+                                let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                                let radial = br.label_dir * ang.cos() + br.label_up * ang.sin();
+                                let rim_pt = br.origin + br.dir * rim_z + radial * (sdf.outer_radius - 1.2);
+                                assert!(
+                                    sdf.eval(rim_pt) < -0.2,
+                                    "Sample {} ({}) {} branch {} collar rim notched at ang {}!",
+                                    sample,
+                                    profile,
+                                    conn.id,
+                                    br.branch_index,
+                                    k * 45
+                                );
+                            }
+                        }
                     }
                 }
             }

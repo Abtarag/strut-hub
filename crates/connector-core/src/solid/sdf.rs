@@ -82,6 +82,7 @@ fn crush_rib_offset(
     rib_count: u8,
     rib_height: f32,
     is_square: bool,
+    skip_pos_x_face: bool,
 ) -> f32 {
     if rib_count == 0 || rib_height <= 1e-4 || r_xy < 1e-3 {
         return 0.0;
@@ -95,8 +96,11 @@ fn crush_rib_offset(
 
     let rib_half_w = (0.85 + rib_height * 1.35).clamp(1.0, 1.85);
     let arc_dist = if is_square {
-        // Place one centered crush rib along each of the 4 flat square walls (at lx=0 or ly=0),
-        // keeping strictly away from the 4 corners (where |lx| ≈ |ly|).
+        // Place one centered crush rib along each flat square wall (at lx=0 or ly=0),
+        // keeping strictly away from the 4 corners and optionally leaving the +X label face flat.
+        if skip_pos_x_face && lx > 0.0 && lx > ly.abs() {
+            return 0.0;
+        }
         let ax = lx.abs();
         let ay = ly.abs();
         let minor = ax.min(ay);
@@ -132,6 +136,7 @@ pub struct LocalBranch {
     pub sleeve_tip: f32,
     pub is_closing_socket: bool,
     pub label_text: String,
+    pub label_upright: bool,
     pub label_z_center: f32,
     pub label_char_h: f32,
     pub label_stroke_half: f32,
@@ -204,7 +209,9 @@ impl ConnectorSdf {
         };
         let square_corner_r = (params.wall_thickness_mm * 0.42).clamp(0.75, outer_radius * 0.22);
         let fillet_radius = if is_square {
-            params.fillet_radius_mm.clamp(1.0, outer_radius * 0.48)
+            params.fillet_radius_mm.clamp(1.0, outer_radius * 0.45)
+        } else if is_male {
+            params.fillet_radius_mm.clamp(1.0, outer_radius * 0.62)
         } else {
             params.fillet_radius_mm.clamp(1.0, outer_radius * 1.12)
         };
@@ -232,7 +239,11 @@ impl ConnectorSdf {
             bmax = bmax.max(node + cp);
         }
 
-        let label_depth = (params.wall_thickness_mm * 0.28).clamp(0.45, 0.78);
+        let label_depth = if is_male {
+            0.65_f32
+        } else {
+            (params.wall_thickness_mm * 0.28).clamp(0.55, 0.80)
+        };
 
         for b in &spec.branches {
             let origin = print_rotation.mul_vec(Vec3::from_array(b.origin_offset));
@@ -247,38 +258,53 @@ impl ConnectorSdf {
             let stop = b.stop_offset_mm;
             let engage = (tip - stop).max(6.0);
 
-            // For female sockets, engrave on the straight outer sleeve `[stop..tip]`.
-            // For male plugs, engrave on the exposed collar neck `[core_radius..stop]`.
+            // Place labels strictly on the straight cylindrical/flat section:
+            //   - Female sockets: outer sleeve `[stop..tip]`
+            //   - Male plugs: straight peg `[stop..tip]` (completely clear of hub fillets & collar lips!)
             let (avail_axial, label_z_center) = if is_male {
-                let ring_pad = if b.branch_index == 1 && params.enable_branch1_ring {
-                    3.6
-                } else {
-                    1.4
-                };
-                let z_start = (core_radius * 0.55).min(stop - 4.0).max(2.0);
-                let z_end = (stop - ring_pad).max(z_start + 3.0);
-                let neck_avail = (z_end - z_start).max(4.5);
-                (neck_avail, (z_start + z_end) * 0.5)
+                let base_margin = 2.8_f32;
+                let tip_margin = 3.2_f32;
+                let av = (engage - base_margin - tip_margin).max(5.5);
+                (av, stop + base_margin + av * 0.5)
             } else {
                 let mouth_margin = if b.branch_index == 1 && params.enable_branch1_ring {
-                    4.2
+                    5.2
                 } else {
-                    2.0
+                    2.2
                 };
-                let hub_margin = (engage * 0.18).max(2.0);
-                let av = (engage - mouth_margin - hub_margin).max(5.0);
+                let hub_margin = (engage * 0.14).max(2.0);
+                let av = (engage - mouth_margin - hub_margin).max(5.5);
                 (av, stop + hub_margin + av * 0.5)
             };
 
-            let max_circ_h = if is_square {
-                ((outer_radius - square_corner_r) * 1.15).clamp(3.2, 5.6)
+            let target_r = if is_male { plug_radius } else { outer_radius };
+            let target_corner_r = if is_male {
+                (square_corner_r * 0.45).max(0.45)
             } else {
-                (outer_radius * 0.92).clamp(3.4, 6.0)
+                square_corner_r
             };
-            let w_norm = string_width_norm(&b.label_text).max(0.6);
-            let max_axial_h = (avail_axial / w_norm).clamp(2.8, 6.2);
-            let label_char_h = max_circ_h.min(max_axial_h);
-            let label_stroke_half = (label_char_h * 0.115).clamp(0.48, 0.75);
+            let avail_circ = if is_square {
+                ((target_r - target_corner_r) * 1.65).max(4.0)
+            } else if is_male {
+                // Keep comfortably inside the rib-free valley between ±45° external crush ribs
+                (target_r * 1.15).max(4.0)
+            } else {
+                (target_r * 1.25).max(4.5)
+            };
+
+            let char_count = b.label_text.chars().count();
+            let label_upright = char_count == 1;
+            let w_norm = string_width_norm(&b.label_text).max(0.62);
+            let label_char_h = if label_upright {
+                (avail_axial * 0.68)
+                    .min(avail_circ / w_norm)
+                    .clamp(4.0, 7.6)
+            } else {
+                (avail_circ * 0.85)
+                    .min(avail_axial / w_norm)
+                    .clamp(3.6, 6.2)
+            };
+            let label_stroke_half = (label_char_h * 0.135).clamp(0.56, 0.86);
 
             let tip_pt = origin + dir * tip;
             let pad = Vec3::new(profile_diag_r + 1.5, profile_diag_r + 1.5, profile_diag_r + 1.5);
@@ -295,6 +321,7 @@ impl ConnectorSdf {
                 sleeve_tip: tip,
                 is_closing_socket: !is_male && b.is_closing_socket,
                 label_text: b.label_text.clone(),
+                label_upright,
                 label_z_center,
                 label_char_h,
                 label_stroke_half,
@@ -389,7 +416,8 @@ impl ConnectorSdf {
             let ly = q.dot(br.label_up);
 
             if self.is_male {
-                // Flush shoulder collar from 0..stop_offset with crisp pipe-stop face
+                // Flush shoulder collar from 0..stop_offset with smooth chamfered rim (eliminates voxel stair-stepping)
+                let collar_round = ((self.outer_radius - self.plug_radius) * 0.42).clamp(0.45, 0.85);
                 let d_collar = sd_capped_profile_z(
                     lx,
                     ly,
@@ -399,12 +427,11 @@ impl ConnectorSdf {
                     self.outer_radius,
                     self.is_square,
                     self.square_corner_r,
-                    0.35,
+                    collar_round,
                 );
                 d_outer = smin_poly(d_outer, d_collar, self.fillet_radius);
 
                 // Internal plug spigot from stop_offset..sleeve_tip with 45° tip lead-in + external crush ribs.
-                // Evaluated smoothly without a tight discontinuity cutoff near stop_offset!
                 let r_xy = (lx * lx + ly * ly).sqrt();
                 let rib_out = if self.crush_rib_count > 0 && lz > br.stop_offset + 1.0 && lz < br.sleeve_tip {
                     crush_rib_offset(
@@ -416,6 +443,7 @@ impl ConnectorSdf {
                         self.crush_rib_count,
                         self.crush_rib_height,
                         self.is_square,
+                        self.is_square && self.enable_labels,
                     )
                 } else {
                     0.0
@@ -432,11 +460,11 @@ impl ConnectorSdf {
                     eff_plug_r,
                     self.is_square,
                     (self.square_corner_r * 0.45).max(0.45),
-                    0.30,
+                    0.40,
                 );
                 let d_plug = if self.crush_rib_count > 0 { d_plug_raw * 0.90 } else { d_plug_raw };
-                // Crisp 1.0 mm base fillet where peg meets flat stop shoulder for bending strength
-                d_outer = smin_poly(d_outer, d_plug, 1.0);
+                // Crisp 1.2 mm base fillet where peg meets flat stop shoulder for bending strength
+                d_outer = smin_poly(d_outer, d_plug, 1.2);
             } else {
                 let d_sleeve = sd_capped_profile_z(
                     lx,
@@ -447,23 +475,25 @@ impl ConnectorSdf {
                     self.outer_radius,
                     self.is_square,
                     self.square_corner_r,
-                    0.45,
+                    0.50,
                 );
                 d_outer = smin_poly(d_outer, d_sleeve, self.fillet_radius);
             }
         }
 
+        // Surface-relative engraving depth accumulator (`d_outer + engrave_depth`):
+        // strictly bounded to `<= 0.85 mm` from the TRUE outer surface, so engravings and
+        // orientation rings can NEVER slice a notch, pit a fillet, or cut a sibling branch!
+        let mut engrave_depth = 0.0_f32;
         let mut d = d_outer;
 
-        // 3. Subtractive features per branch: ALL cutters are strictly bounded to their own branch
-        //    so no cutter can ever slice or notch a sibling branch!
+        // 3. Subtractive features per branch
         for br in &self.branches {
             let q = p - br.origin;
             let lz = q.dot(br.dir);
             let lx = q.dot(br.label_dir);
             let ly = q.dot(br.label_up);
             let r_xy = (lx * lx + ly * ly).sqrt();
-            // Signed radial distance OUTSIDE this branch's outer wall (0 on wall, <0 inside, >0 outside)
             let surf_out = if self.is_square {
                 lx.abs().max(ly.abs()) - self.outer_radius
             } else {
@@ -482,6 +512,7 @@ impl ConnectorSdf {
                         self.crush_rib_count,
                         self.crush_rib_height,
                         self.is_square,
+                        false,
                     )
                 } else {
                     0.0
@@ -569,77 +600,74 @@ impl ConnectorSdf {
                 d = d.max(-d_hole);
             }
 
-            // 3c. Optional tactile orientation ring on Branch 1 — strictly bounded to Branch 1's outer wall!
-            if self.enable_branch1_ring && br.branch_index == 1 {
-                let ring_z_opt = if self.is_male {
-                    // Only carve ring on male collar if collar neck extends clearly past hub core
-                    if br.stop_offset >= self.core_radius + 3.0 {
-                        Some(br.stop_offset - 2.0)
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(br.sleeve_tip - 2.3)
-                };
-                if let Some(ring_z) = ring_z_opt {
-                    let dz_ring = (lz - ring_z).abs();
-                    let ring_depth = (br.label_depth * 0.75).min(0.5);
-                    if dz_ring < 2.2 && surf_out < 1.8 && surf_out > -(ring_depth + 1.6) {
-                        let delta_r = -surf_out;
-                        let ring_half_w = ring_depth + 0.15;
-                        let d_ring = (delta_r - ring_depth)
-                            .max(surf_out - 0.8)
-                            .max((dz_ring - ring_half_w + delta_r) * 0.70710678);
-                        d = d.max(-d_ring);
+            // 3c. Optional tactile orientation ring on Branch 1 (Female Sockets only — Male Plugs
+            //     use the crisp peg label without cutting a stress-riser notch into the collar rim!)
+            if !self.is_male && self.enable_branch1_ring && br.branch_index == 1 {
+                let ring_z = br.sleeve_tip - 2.6;
+                let dz_ring = (lz - ring_z).abs();
+                let ring_depth = 0.48_f32;
+                let ring_half_w = 0.35_f32;
+                if dz_ring < ring_half_w + ring_depth && surf_out.abs() < 2.0 {
+                    let g_ring = (ring_depth - (dz_ring - ring_half_w).max(0.0)).max(0.0);
+                    if g_ring > engrave_depth {
+                        engrave_depth = g_ring;
                     }
                 }
             }
 
-            // 3d. Debossed 45° V-groove connector/branch label on outward face (`+label_dir`),
-            //     strictly bounded to this branch's outer wall and axial sleeve/collar span!
-            let label_z_min = if self.is_male { 1.0 } else { br.stop_offset - 1.5 };
-            let label_z_max = if self.is_male { br.stop_offset + 0.5 } else { br.sleeve_tip + 0.5 };
+            // 3d. Surface-relative 45° beveled debossed label on outward face (`+label_dir`):
+            //     carved strictly onto the straight outer sleeve (female) or straight peg (male)!
             if self.enable_labels
                 && !br.label_text.is_empty()
                 && lx > 0.0
-                && lz >= label_z_min
-                && lz <= label_z_max
+                && lz >= br.stop_offset + 1.0
+                && lz <= br.sleeve_tip - 1.0
+                && d_outer.abs() < br.label_depth + 2.2
             {
-                let (in_band, delta_r, v_coord) = if self.is_square {
-                    let dr = self.outer_radius - lx;
-                    let flat_half = (self.outer_radius - self.square_corner_r * 0.5).max(1.0);
-                    (
-                        dr > -1.5 && dr < br.label_depth + 1.2 && ly.abs() < flat_half,
-                        dr,
-                        ly,
-                    )
+                let target_r = if self.is_male { self.plug_radius } else { self.outer_radius };
+                let target_corner_r = if self.is_male {
+                    (self.square_corner_r * 0.45).max(0.45)
                 } else {
-                    let dr = self.outer_radius - r_xy;
+                    self.square_corner_r
+                };
+                let (in_face, v_circ) = if self.is_square {
+                    let flat_half = (target_r - target_corner_r * 0.5).max(1.0);
+                    ((lx - target_r).abs() < 2.2 && ly.abs() < flat_half, ly)
+                } else {
                     (
-                        dr > -1.5 && dr < br.label_depth + 1.2,
-                        dr,
-                        self.outer_radius * ly.atan2(lx),
+                        (r_xy - target_r).abs() < 2.2 && ly.abs() < target_r * 0.92,
+                        target_r * ly.atan2(lx),
                     )
                 };
 
-                if in_band {
-                    let u = lz - br.label_z_center;
-                    let max_rel = br.label_stroke_half + br.label_depth + 1.2;
+                if in_face {
+                    let (u, v) = if br.label_upright {
+                        // Single-digit branch numbers stand upright facing the branch tip!
+                        (-v_circ, lz - br.label_z_center)
+                    } else {
+                        // Multi-character Branch-1 IDs (`C1-1`, `T1-1`) read left-to-right hub→tip!
+                        (lz - br.label_z_center, v_circ)
+                    };
+                    let max_rel = br.label_stroke_half + br.label_depth + 0.4;
                     let d_2d = sd_string_centerline(
                         &br.label_text,
                         u,
-                        v_coord,
+                        v,
                         br.label_char_h,
                         max_rel,
                     );
-                    if d_2d < max_rel {
-                        let d_groove = (delta_r - br.label_depth)
-                            .max((-delta_r) - 0.7)
-                            .max((d_2d - br.label_stroke_half + delta_r) * 0.70710678);
-                        d = d.max(-d_groove);
+                    if d_2d < br.label_stroke_half + br.label_depth {
+                        let g_lbl = (br.label_depth - (d_2d - br.label_stroke_half).max(0.0)).max(0.0);
+                        if g_lbl > engrave_depth {
+                            engrave_depth = g_lbl;
+                        }
                     }
                 }
             }
+        }
+
+        if engrave_depth > 0.0 {
+            d = d.max(d_outer + engrave_depth);
         }
 
         // 4. Optional flat build-plate pad on bottom
@@ -820,6 +848,7 @@ impl FitGaugeSdf {
                         self.crush_rib_count,
                         self.crush_rib_height,
                         self.is_square,
+                        false,
                     )
                 } else {
                     0.0
@@ -893,6 +922,7 @@ impl FitGaugeSdf {
                         self.crush_rib_count,
                         self.crush_rib_height,
                         self.is_square,
+                        false,
                     )
                 } else {
                     0.0
