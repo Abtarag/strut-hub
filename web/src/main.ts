@@ -506,7 +506,7 @@ class StrutHubApp {
                 <span class="section-meta" id="stock-meta">—</span>
               </div>
               <div class="hint-text" style="margin-bottom:8px;">
-                First-Fit Decreasing layout accounting for saw kerf. Click any segment to locate that strut on the 3D frame.
+                Exact Branch-and-Bound 1D cutting-stock optimization accounting for saw kerf (minimizes stock pipes &amp; consolidates offcuts). Click any segment to locate it on the 3D frame.
               </div>
             </div>
             <div class="stock-list" id="stock-list"></div>

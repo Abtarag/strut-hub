@@ -744,4 +744,76 @@ mod tests {
             assert!(placed_e.iter().all(|&x| x), "All edges must be placed");
         }
     }
+
+    #[test]
+    fn test_exact_branch_and_bound_stock_solver_beats_ffd_and_respects_kerf() {
+        use crate::solver::stock::build_stock_plan;
+        use crate::solver::SolvedEdge;
+
+        let make_edge = |idx: usize, cut_mm: f32| SolvedEdge {
+            index: idx,
+            id: format!("E{}", idx + 1),
+            from_connector_idx: 0,
+            from_connector_id: "C1".to_string(),
+            from_print_id: "C1".to_string(),
+            from_branch: 1,
+            to_connector_idx: 1,
+            to_connector_id: "C2".to_string(),
+            to_print_id: "C2".to_string(),
+            to_branch: 1,
+            raw_length_mm: cut_mm + 40.0,
+            cut_length_mm: cut_mm,
+            sleeve_gap_mm: cut_mm - 20.0,
+            from_offset_mm: 20.0,
+            to_offset_mm: 20.0,
+            cut_group: "A".to_string(),
+            assembly_step: idx + 1,
+            is_closing_strut: false,
+            uses_closing_socket: false,
+            edge_normal: [0.0, 0.0, 1.0],
+            status: "ok".to_string(),
+            status_note: String::new(),
+        };
+
+        // 1. Classic hard 1D cutting-stock instance WITH saw kerf (K = 3.0 mm, S = 1000.0 mm):
+        //    Both FFD and BFD require 3 pipes (packing 398+348+3=749 on Pipe 1, leaving 251 < 298).
+        //    Exact Branch-and-Bound packs 2 pipes with 0.0 mm waste:
+        //      Pipe 1: 398 + 298 + 298 + 2*3 = 1000.0 mm
+        //      Pipe 2: 348 + 348 + 298 + 2*3 = 1000.0 mm
+        let cuts_1 = [398.0, 348.0, 348.0, 298.0, 298.0, 298.0];
+        let edges_1: Vec<SolvedEdge> = cuts_1
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| make_edge(i, l))
+            .collect();
+        let (plan_1, waste_1) = build_stock_plan(&edges_1, 1000.0, 3.0);
+        assert_eq!(plan_1.len(), 2, "Exact B&B must beat FFD/BFD (3 pipes) and find 2 pipes!");
+        assert!(waste_1.abs() < 0.05, "Expected 0.0 mm waste, got {}", waste_1);
+        for bin in &plan_1 {
+            let sum_cuts: f32 = bin.cuts_mm.iter().sum();
+            let kerfs = (bin.cuts_mm.len() - 1) as f32 * 3.0;
+            assert!(sum_cuts + kerfs <= 1000.05, "Pipe exceeded stock length!");
+        }
+
+        // 2. Multi-bin exact instance (6 exact pipes where FFD/BFD need 7+):
+        //    3 copies of the classic triplet pattern (18 cuts, S = 1000, K = 3)
+        let mut edges_2 = Vec::new();
+        for rep in 0..3 {
+            for (k, &l) in cuts_1.iter().enumerate() {
+                edges_2.push(make_edge(rep * 6 + k, l));
+            }
+        }
+        let (plan_2, waste_2) = build_stock_plan(&edges_2, 1000.0, 3.0);
+        assert_eq!(plan_2.len(), 6, "Expected exact 6 pipes for 18-cut instance, got {}", plan_2.len());
+        assert!(waste_2.abs() < 0.05, "Expected 0.0 mm total waste, got {}", waste_2);
+        let placed_total: usize = plan_2.iter().map(|b| b.edge_ids.len()).sum();
+        assert_eq!(placed_total, 18, "All 18 cuts must be placed exactly once");
+
+        // 3. Oversized cut (> stock_len) handled cleanly without failing
+        let edges_3 = vec![make_edge(0, 1200.0), make_edge(1, 500.0), make_edge(2, 490.0)];
+        let (plan_3, _) = build_stock_plan(&edges_3, 1000.0, 3.0);
+        assert_eq!(plan_3.len(), 2);
+        let placed_3: usize = plan_3.iter().map(|b| b.edge_ids.len()).sum();
+        assert_eq!(placed_3, 3);
+    }
 }

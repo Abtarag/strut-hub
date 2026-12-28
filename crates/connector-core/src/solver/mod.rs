@@ -1,4 +1,5 @@
 pub mod assembly;
+pub mod stock;
 pub mod symmetry;
 
 use crate::math::{segment_segment_distance, Vec3};
@@ -6,6 +7,7 @@ use crate::mesh::graph::PreparedGraph;
 use crate::solver::assembly::{
     compute_assembly_plan, compute_stability, AssemblyStep, StabilityReport,
 };
+use crate::solver::stock::build_stock_plan;
 use crate::solver::symmetry::analyze_symmetry;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -1229,49 +1231,6 @@ fn group_label(idx: usize) -> String {
     }
     chars.reverse();
     chars.into_iter().collect()
-}
-
-fn build_stock_plan(
-    edges: &[SolvedEdge],
-    stock_len: f32,
-    kerf: f32,
-) -> (Vec<StockPipePlan>, f32) {
-    let mut items: Vec<(f32, String)> = edges
-        .iter()
-        .filter(|e| e.cut_length_mm > 0.5)
-        .map(|e| (e.cut_length_mm, e.id.clone()))
-        .collect();
-    items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut bins: Vec<StockPipePlan> = Vec::new();
-    for (len, eid) in items {
-        let mut placed = false;
-        for bin in &mut bins {
-            let needed = if bin.cuts_mm.is_empty() { len } else { len + kerf };
-            if bin.used_mm + needed <= stock_len + 1e-3 {
-                bin.cuts_mm.push(round1(len));
-                bin.edge_ids.push(eid.clone());
-                bin.used_mm = round1(bin.used_mm + needed);
-                bin.waste_mm = round1((stock_len - bin.used_mm).max(0.0));
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            let used = round1(len);
-            let waste = round1((stock_len - used).max(0.0));
-            bins.push(StockPipePlan {
-                pipe_index: bins.len() + 1,
-                cuts_mm: vec![used],
-                edge_ids: vec![eid],
-                used_mm: used,
-                waste_mm: waste,
-            });
-        }
-    }
-
-    let total_waste = bins.iter().map(|b| b.waste_mm).sum();
-    (bins, total_waste)
 }
 
 #[inline]
