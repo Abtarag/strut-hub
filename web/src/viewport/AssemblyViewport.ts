@@ -259,6 +259,24 @@ export class AssemblyViewport {
     const unitSphere = new THREE.SphereGeometry(1, 16, 12);
     const upVec = new THREE.Vector3(0, 1, 0);
 
+    // Build an exact right-handed orientation whose local +Y matches `axisDir`
+    // and local +X aligns with `faceHint` projected perpendicular to `axisDir`.
+    const orientBeam = (axisDir: THREE.Vector3, faceHint?: [number, number, number]): THREE.Quaternion => {
+      if (!isSquare || !faceHint) {
+        return new THREE.Quaternion().setFromUnitVectors(upVec, axisDir);
+      }
+      const y = axisDir.clone().normalize();
+      const hint = toScene(faceHint);
+      const x = hint.sub(y.clone().multiplyScalar(hint.dot(y)));
+      if (x.lengthSq() < 1e-6) {
+        return new THREE.Quaternion().setFromUnitVectors(upVec, y);
+      }
+      x.normalize();
+      const z = new THREE.Vector3().crossVectors(x, y).normalize();
+      const m = new THREE.Matrix4().makeBasis(x, y, z);
+      return new THREE.Quaternion().setFromRotationMatrix(m);
+    };
+
     // 4. Render compensated cut tubes (struts)
     for (const edge of frame.edges) {
       const cA = frame.connectors[edge.from_connector_idx];
@@ -289,7 +307,7 @@ export class AssemblyViewport {
       });
       const mesh = new THREE.Mesh(unitStrutGeo, mat);
       mesh.position.copy(midPt);
-      mesh.quaternion.setFromUnitVectors(upVec, unitDir);
+      mesh.quaternion.copy(orientBeam(unitDir, edge.edge_normal));
       mesh.scale.set(pipeR, Math.max(cutLen, 6), pipeR);
       mesh.userData = { kind: 'edge', index: edge.index };
 
@@ -315,7 +333,7 @@ export class AssemblyViewport {
       for (const n of nodes) {
         const core = new THREE.Mesh(unitSphere, hubMat);
         core.position.copy(toScene(n));
-        core.scale.setScalar(sleeveR * (isSquare ? 1.32 : 1.12));
+        core.scale.setScalar(sleeveR * 1.07);
         core.userData = { kind: 'connector', index: conn.index };
         grp.add(core);
         this.pickables.push(core);
@@ -346,7 +364,7 @@ export class AssemblyViewport {
         const shownLen = isMale ? br.stop_offset_mm : br.sleeve_tip_mm;
         const sleeve = new THREE.Mesh(unitStrutGeo, hubMat);
         sleeve.position.copy(bOrig).addScaledVector(bDir, shownLen * 0.5);
-        sleeve.quaternion.setFromUnitVectors(upVec, bDir);
+        sleeve.quaternion.copy(orientBeam(bDir, br.label_dir));
         sleeve.scale.set(sleeveR, Math.max(shownLen, 2.0), sleeveR);
         sleeve.userData = { kind: 'connector', index: conn.index };
         grp.add(sleeve);

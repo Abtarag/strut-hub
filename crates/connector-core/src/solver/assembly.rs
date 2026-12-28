@@ -1,12 +1,11 @@
 use crate::math::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StabilityReport {
     /// 3D Center of Mass in physical mm (Z-up).
     pub center_of_mass_mm: [f32; 3],
-    /// 2D ground-plane (XY) convex hull polygon of base-contact vertices (`Z <= 8 mm`).
+    /// 2D ground-plane (XY) convex hull polygon of base-contact vertices (`Z <= tol`).
     pub support_polygon_xy: Vec<[f32; 2]>,
     /// Number of connectors resting on the ground plane.
     pub ground_contact_count: usize,
@@ -25,12 +24,17 @@ pub struct AssemblyStep {
     pub edge_index: usize,
     /// Connectors newly introduced at this step (0, 1, or 2).
     pub new_connectors: Vec<usize>,
-    /// True if BOTH endpoints were already placed in earlier steps (a rigid loop-closing strut!).
+    /// True if BOTH endpoints were already anchored by >=2 prior struts (a true rigid loop-closing strut!).
     pub is_closing_strut: bool,
 }
 
-/// Compute a practical bottom-to-top assembly order starting from ground-contact connectors
-/// and identify loop-closing struts where both endpoints are already anchored.
+/// Compute a structurally rigid bottom-to-top assembly order:
+///
+/// 1. Always complete EVERY available edge connecting already-placed connectors FIRST
+///    (locking triangles/loops for immediate rigidity before introducing any new hub).
+/// 2. Only when zero edges remain between already-placed hubs, introduce the single next
+///    unplaced hub with the MOST connections back into the already-built structure
+///    (preferring lowest Z on ties), then immediately return to step 1 to lock all its edges!
 pub fn compute_assembly_plan(
     positions: &[Vec3],
     edges: &[[usize; 2]],
@@ -47,88 +51,141 @@ pub fn compute_assembly_plan(
         adj[v].push((ei, u));
     }
 
-    // Start BFS/priority expansion from lowest-Z ground vertices
-    let mut visited_v = vec![false; n_v];
+    let mut placed_v = vec![false; n_v];
+    let mut placed_deg = vec![0usize; n_v];
     let mut placed_e = vec![false; n_e];
     let mut steps: Vec<AssemblyStep> = Vec::with_capacity(n_e);
     let mut is_closing = vec![false; n_e];
 
-    // Order all vertices by ascending Z so disconnected components also start at their lowest point
-    let mut z_order: Vec<usize> = (0..n_v).collect();
-    z_order.sort_by(|&a, &b| {
-        positions[a]
-            .z
-            .partial_cmp(&positions[b].z)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    while steps.len() < n_e {
+        // Priority 1: ALWAYS complete any unplaced edge whose BOTH endpoints are already placed!
+        let mut best_ready_edge: Option<(usize, f32, f32)> = None; // (edge_idx, avg_z, len)
+        for (ei, &[u, v]) in edges.iter().enumerate() {
+            if placed_e[ei] {
+                continue;
+            }
+            if placed_v[u] && placed_v[v] {
+                let avg_z = (positions[u].z + positions[v].z) * 0.5;
+                let len = (positions[v] - positions[u]).length();
+                let replace = match best_ready_edge {
+                    None => true,
+                    Some((_, bz, bl)) => avg_z < bz - 1.0 || ((avg_z - bz).abs() <= 1.0 && len < bl),
+                };
+                if replace {
+                    best_ready_edge = Some((ei, avg_z, len));
+                }
+            }
+        }
 
-    let mut frontier: VecDeque<usize> = VecDeque::new();
-
-    for &seed in &z_order {
-        if visited_v[seed] {
+        if let Some((ei, _, _)) = best_ready_edge {
+            let [u, v] = edges[ei];
+            placed_e[ei] = true;
+            // True hard-to-insert rigid loop closure: BOTH endpoints are already fixed by >= 2 struts
+            let rigid_closure = placed_deg[u] >= 2 && placed_deg[v] >= 2;
+            is_closing[ei] = rigid_closure;
+            placed_deg[u] += 1;
+            placed_deg[v] += 1;
+            steps.push(AssemblyStep {
+                step: steps.len() + 1,
+                edge_index: ei,
+                new_connectors: Vec::new(),
+                is_closing_strut: rigid_closure,
+            });
             continue;
         }
-        visited_v[seed] = true;
-        frontier.push_back(seed);
 
-        while !frontier.is_empty() {
-            // Sort current frontier by ascending Z so we build layer-by-layer from bottom up
-            let mut layer: Vec<usize> = frontier.drain(..).collect();
-            layer.sort_by(|&a, &b| {
-                positions[a]
-                    .z
-                    .partial_cmp(&positions[b].z)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+        // Priority 2: Introduce the single best unplaced vertex adjacent to the built structure.
+        // Maximize number of connections back into already-placed hubs (locks triangles immediately!),
+        // breaking ties by lowest Z (bottom-up gravity stability).
+        let mut best_frontier: Option<(usize, usize, f32, usize)> = None; // (v, links_to_placed, z, best_edge)
+        for v in 0..n_v {
+            if placed_v[v] {
+                continue;
+            }
+            let mut links = 0usize;
+            let mut best_anchor_edge: Option<(usize, f32)> = None;
+            for &(ei, nb) in &adj[v] {
+                if !placed_e[ei] && placed_v[nb] {
+                    links += 1;
+                    let nb_z = positions[nb].z;
+                    if best_anchor_edge.map_or(true, |(_, bz)| nb_z < bz) {
+                        best_anchor_edge = Some((ei, nb_z));
+                    }
+                }
+            }
+            if links > 0 {
+                let vz = positions[v].z;
+                let (ei, _) = best_anchor_edge.unwrap();
+                let better = match best_frontier {
+                    None => true,
+                    Some((_, b_links, bz, _)) => {
+                        // Strongly prefer vertices forming immediate triangles (>=2 links) while
+                        // still keeping growth bottom-to-top within similar Z bands (within 25mm)
+                        if (vz - bz).abs() > 25.0 {
+                            vz < bz
+                        } else if links != b_links {
+                            links > b_links
+                        } else {
+                            vz < bz
+                        }
+                    }
+                };
+                if better {
+                    best_frontier = Some((v, links, vz, ei));
+                }
+            }
+        }
+
+        if let Some((new_v, _, _, ei)) = best_frontier {
+            let [u, v] = edges[ei];
+            placed_v[new_v] = true;
+            placed_e[ei] = true;
+            placed_deg[u] += 1;
+            placed_deg[v] += 1;
+            steps.push(AssemblyStep {
+                step: steps.len() + 1,
+                edge_index: ei,
+                new_connectors: vec![new_v],
+                is_closing_strut: false,
             });
+            continue;
+        }
 
-            // Pass 1: attach edges that introduce a NEW vertex (easy open insertion!)
-            // Pass 2: attach horizontal/ring edges closing between already-visited vertices in this layer
-            let mut deferred_closing: Vec<usize> = Vec::new();
-
-            for &u in &layer {
-                // Sort incident edges by neighbor Z ascending
-                let mut inc = adj[u].clone();
-                inc.sort_by(|a, b| {
-                    positions[a.1]
-                        .z
-                        .partial_cmp(&positions[b.1].z)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                for (ei, v) in inc {
-                    if placed_e[ei] {
-                        continue;
-                    }
-                    if !visited_v[v] {
-                        visited_v[v] = true;
-                        placed_e[ei] = true;
-                        frontier.push_back(v);
-                        let new_conns = if steps.is_empty() { vec![u, v] } else { vec![v] };
-                        steps.push(AssemblyStep {
-                            step: steps.len() + 1,
-                            edge_index: ei,
-                            new_connectors: new_conns,
-                            is_closing_strut: false,
-                        });
-                    } else {
-                        deferred_closing.push(ei);
-                    }
-                }
+        // Priority 3: Start a new connected component (or initial seed) at the lowest-Z edge!
+        let mut best_seed: Option<(usize, f32, f32)> = None; // (edge_idx, max_z, avg_z)
+        for (ei, &[u, v]) in edges.iter().enumerate() {
+            if placed_e[ei] {
+                continue;
             }
-
-            for ei in deferred_closing {
-                if placed_e[ei] {
-                    continue;
-                }
-                placed_e[ei] = true;
-                is_closing[ei] = true;
-                steps.push(AssemblyStep {
-                    step: steps.len() + 1,
-                    edge_index: ei,
-                    new_connectors: Vec::new(),
-                    is_closing_strut: true,
-                });
+            let max_z = positions[u].z.max(positions[v].z);
+            let avg_z = (positions[u].z + positions[v].z) * 0.5;
+            if best_seed.map_or(true, |(_, bm, ba)| max_z < bm - 1.0 || ((max_z - bm).abs() <= 1.0 && avg_z < ba)) {
+                best_seed = Some((ei, max_z, avg_z));
             }
+        }
+
+        if let Some((ei, _, _)) = best_seed {
+            let [u, v] = edges[ei];
+            let mut new_conns = Vec::new();
+            if !placed_v[u] {
+                placed_v[u] = true;
+                new_conns.push(u);
+            }
+            if !placed_v[v] {
+                placed_v[v] = true;
+                new_conns.push(v);
+            }
+            placed_e[ei] = true;
+            placed_deg[u] += 1;
+            placed_deg[v] += 1;
+            steps.push(AssemblyStep {
+                step: steps.len() + 1,
+                edge_index: ei,
+                new_connectors: new_conns,
+                is_closing_strut: false,
+            });
+        } else {
+            break;
         }
     }
 
@@ -152,7 +209,6 @@ pub fn compute_stability(
         };
     }
 
-    // Approximate relative masses: hub mass ~ 0.12 * OD^2, pipe linear mass ~ 0.015 * OD per mm
     let hub_mass = (pipe_od_mm * pipe_od_mm * 0.12).max(10.0);
     let pipe_mass_per_mm = (pipe_od_mm * 0.015).max(0.15);
 
@@ -177,7 +233,6 @@ pub fn compute_stability(
         Vec3::ZERO
     };
 
-    // Find ground-contact vertices (within 8 mm of lowest Z, or 1% of height)
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
     for &p in positions {
@@ -203,7 +258,6 @@ pub fn compute_stability(
     }
 }
 
-/// Andrew's Monotone Chain 2D convex hull returning CCW vertices.
 fn convex_hull_2d(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     if points.len() <= 2 {
         return points.to_vec();
@@ -245,8 +299,6 @@ fn convex_hull_2d(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     lower
 }
 
-/// Signed margin (mm) of point `p` relative to a CCW 2D convex polygon.
-/// Positive = inside polygon; Negative = outside polygon (distance to closest edge/vertex).
 fn point_in_convex_polygon_margin(p: [f32; 2], poly: &[[f32; 2]]) -> (bool, f32) {
     if poly.is_empty() {
         return (false, 0.0);
@@ -273,7 +325,6 @@ fn point_in_convex_polygon_margin(p: [f32; 2], poly: &[[f32; 2]]) -> (bool, f32)
         if elen < 1e-5 {
             continue;
         }
-        // For CCW polygon, inward normal is (-ey, ex) / elen
         let signed = ((p[0] - a[0]) * (-ey) + (p[1] - a[1]) * ex) / elen;
         if signed < 0.0 {
             inside = false;

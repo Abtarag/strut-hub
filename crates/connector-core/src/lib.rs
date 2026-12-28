@@ -564,4 +564,166 @@ mod tests {
         let mesh = extract_surface_nets(&ConnectorSdf::from_spec(bridge, &merge_params), 0.75);
         assert!(mesh.triangles.len() > 2000);
     }
+
+    #[test]
+    fn test_male_plug_branches_never_sliced_by_branch1_ring_or_cutters() {
+        for sample in ["pyramid", "icosahedron"] {
+            let stl = generate_sample_stl(sample).unwrap();
+            let raw = parse_mesh(&stl, "sample.stl").unwrap();
+            let (wv, wt, ee) = weld_mesh(&raw);
+            let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 1.5);
+
+            for profile in ["round", "square"] {
+                let params = FrameParams {
+                    target_size_mm: 1200.0,
+                    pipe_od_mm: 21.34,
+                    pipe_id_mm: 15.80,
+                    joint_style: "male_plug".to_string(),
+                    tube_profile: profile.to_string(),
+                    enable_branch1_ring: true,
+                    enable_labels: true,
+                    enable_flat_base: false,
+                    crush_rib_count: 4,
+                    ..FrameParams::default()
+                };
+                let solved = solve_frame(&graph, &params).unwrap();
+                for conn in &solved.connectors {
+                    let sdf = ConnectorSdf::from_spec(conn, &params);
+                    for br in &sdf.branches {
+                        let mut z = 1.0_f32;
+                        while z <= br.sleeve_tip - 1.5 {
+                            let pt = br.origin + br.dir * z;
+                            let val = sdf.eval(pt);
+                            assert!(
+                                val < -0.5,
+                                "Sample {} ({}) connector {} branch {} was sliced at z={:.1} (sdf={:.3})!",
+                                sample,
+                                profile,
+                                conn.id,
+                                br.branch_index,
+                                z,
+                                val
+                            );
+                            z += 0.5;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_square_tube_both_ends_aligned_and_watertight() {
+        let stl = generate_sample_stl("icosahedron").unwrap();
+        let raw = parse_mesh(&stl, "ico.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 1.0);
+        let params = FrameParams {
+            target_size_mm: 1200.0,
+            pipe_od_mm: 20.0,
+            tube_profile: "square".to_string(),
+            enable_closing_sockets: true,
+            enable_branch1_ring: true,
+            enable_labels: true,
+            crush_rib_count: 4,
+            voxel_size_mm: 0.70,
+            ..FrameParams::default()
+        };
+        let solved = solve_frame(&graph, &params).unwrap();
+
+        for edge in &solved.edges {
+            let en = crate::math::Vec3::from_array(edge.edge_normal);
+            assert!(en.length() > 0.99, "edge_normal must be unit vector");
+
+            let ca = &solved.connectors[edge.from_connector_idx];
+            let cb = &solved.connectors[edge.to_connector_idx];
+            let ba = ca.branches.iter().find(|b| b.edge_index == edge.index).unwrap();
+            let bb = cb.branches.iter().find(|b| b.edge_index == edge.index).unwrap();
+
+            let la = crate::math::Vec3::from_array(ba.label_dir);
+            let lb = crate::math::Vec3::from_array(bb.label_dir);
+            let da = la.dot(en).abs();
+            let db = lb.dot(en).abs();
+            assert!(
+                da < 1e-3 || (da - 1.0).abs() < 1e-3,
+                "Edge {} from-socket square orientation not aligned to edge_normal (dot={})",
+                edge.id,
+                da
+            );
+            assert!(
+                db < 1e-3 || (db - 1.0).abs() < 1e-3,
+                "Edge {} to-socket square orientation not aligned to edge_normal (dot={})",
+                edge.id,
+                db
+            );
+            // Both sockets must share exact orthogonal square axes (0° or 90° relative roll)
+            let rel = la.dot(lb).abs();
+            assert!(
+                rel < 1e-3 || (rel - 1.0).abs() < 1e-3,
+                "Edge {} opposite square sockets twisted! dot={}",
+                edge.id,
+                rel
+            );
+        }
+
+        // Check female square sleeve wall integrity & watertightness
+        let sdf = ConnectorSdf::from_spec(&solved.connectors[0], &params);
+        let mesh = extract_surface_nets(&sdf, 0.70);
+        let mut ec: FxHashMap<(u32, u32), i32> = FxHashMap::default();
+        for &[a, b, c] in &mesh.triangles {
+            *ec.entry((a, b)).or_insert(0) += 1;
+            *ec.entry((b, c)).or_insert(0) += 1;
+            *ec.entry((c, a)).or_insert(0) += 1;
+        }
+        assert_eq!(
+            ec.iter().filter(|(&(u, v), &cnt)| ec.get(&(v, u)).copied().unwrap_or(0) != cnt).count(),
+            0,
+            "Square tube connector must be strictly watertight"
+        );
+    }
+
+    #[test]
+    fn test_assembly_order_completes_all_existing_edges_before_new_hubs() {
+        for sample in ["pyramid", "cube", "geodesic_dome", "icosahedron"] {
+            let stl = generate_sample_stl(sample).unwrap();
+            let raw = parse_mesh(&stl, "s.stl").unwrap();
+            let (wv, wt, ee) = weld_mesh(&raw);
+            let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 1.5);
+            let params = FrameParams::default();
+            let solved = solve_frame(&graph, &params).unwrap();
+
+            let mut placed_v = vec![false; solved.connectors.len()];
+            let mut placed_e = vec![false; solved.edges.len()];
+
+            for step in &solved.assembly_steps {
+                let e = &solved.edges[step.edge_index];
+                let u = e.from_connector_idx;
+                let v = e.to_connector_idx;
+                let both_already_placed = placed_v[u] && placed_v[v];
+
+                // Check whether ANY unplaced edge currently connects two already-placed hubs
+                let available_between_placed = solved.edges.iter().any(|cand| {
+                    !placed_e[cand.index]
+                        && placed_v[cand.from_connector_idx]
+                        && placed_v[cand.to_connector_idx]
+                });
+
+                if available_between_placed {
+                    assert!(
+                        both_already_placed,
+                        "Sample {} step {}: introduced a new hub ({}->{}) while an edge between already-placed hubs was still unplaced!",
+                        sample,
+                        step.step,
+                        e.from_connector_id,
+                        e.to_connector_id
+                    );
+                }
+
+                placed_e[e.index] = true;
+                placed_v[u] = true;
+                placed_v[v] = true;
+            }
+            assert!(placed_e.iter().all(|&x| x), "All edges must be placed");
+        }
+    }
 }

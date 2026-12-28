@@ -223,6 +223,9 @@ pub struct SolvedEdge {
     /// True if its female sockets are generated as Open-C drop-in closing cradles.
     #[serde(default)]
     pub uses_closing_socket: bool,
+    /// Shared unit face normal perpendicular to the edge (used to align square tube roll at both ends).
+    #[serde(default)]
+    pub edge_normal: [f32; 3],
     pub status: String,
     pub status_note: String,
 }
@@ -397,7 +400,11 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
     } else {
         (bore_radius + sep_wall * 0.5) * profile_factor
     };
-    let d_min = (outer_radius * 0.65 * profile_factor).max(3.5);
+    let d_min = if is_male {
+        (outer_radius * 1.15 * profile_factor + 4.5).max(12.0)
+    } else {
+        (outer_radius * 0.65 * profile_factor).max(3.5)
+    };
     let extra_c = params.extra_clearance_mm.max(0.0);
 
     // Precompute per-vertex raw offsets to detect colliding short edges (for optional Bridge Merge!)
@@ -551,7 +558,23 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         }
     }
 
-    // Build per-connector incident active branch list: (edge_idx, remote_conn, local_v, remote_v, dir)
+    // Compute one shared face normal per edge perpendicular to edge axis so square tubes
+    // align identically at BOTH endpoint sockets with zero twist mismatch!
+    let edge_face_normals: Vec<Vec3> = active_edges
+        .iter()
+        .map(|ae| {
+            let dir = (v_positions[ae.vv] - v_positions[ae.vu]).normalize_or(Vec3::Z);
+            let avg_n = (v_normals[ae.vu] + v_normals[ae.vv]).normalize_or(Vec3::Z);
+            let proj = avg_n - dir * avg_n.dot(dir);
+            if proj.length_sq() > 1e-4 {
+                proj.normalize()
+            } else {
+                dir.orthonormal_basis().0
+            }
+        })
+        .collect();
+
+    // Build per-connector incident active branch list: (edge_idx, remote_conn, local_v, dir)
     let mut conn_inc: Vec<Vec<(usize, usize, usize, Vec3)>> = vec![Vec::new(); n_conn];
     for (ei, ae) in active_edges.iter().enumerate() {
         let dir_uv = (v_positions[ae.vv] - v_positions[ae.vu]).normalize_or(Vec3::Z);
@@ -619,7 +642,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             let mut stop_d = d_min;
             let mut branch_min_ang = 180.0_f32;
 
-            // Compare against sibling branches sharing the same node vertex (or all if standard hub)
             for (j, &(_, _, other_vi, dir_j)) in inc.iter().enumerate() {
                 if i == j || (is_bridge && other_vi != local_vi) {
                     continue;
@@ -639,7 +661,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 }
             }
 
-            // For bridge hubs, also clear internal bridge beam direction leaving local_vi
             if is_bridge {
                 let l_node = v_local_node_idx[local_vi];
                 let p_local = Vec3::from_array(bridge_nodes_per_conn[ci][l_node]);
@@ -676,7 +697,31 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             c_min = c_min.min(tip_pt - Vec3::new(outer_radius, outer_radius, outer_radius));
             c_max = c_max.max(tip_pt + Vec3::new(outer_radius, outer_radius, outer_radius));
 
-            let label_dir = compute_best_label_dir(dir_i, i, &sibling_tuples, normals[ci]);
+            // For square tubing, lock BOTH ends of an edge to the exact same shared face normal
+            // (choosing whichever of the 4 orthogonal square faces is most unobstructed for labeling!)
+            let label_dir = if is_square {
+                let n0 = edge_face_normals[ei];
+                let n1 = dir_i.cross(n0).normalize_or(dir_i.orthonormal_basis().0);
+                let four_faces = [n0, -n0, n1, -n1];
+                let mut best_f = n0;
+                let mut best_sc = f32::NEG_INFINITY;
+                for &cand in &four_faces {
+                    let mut min_away = 2.0_f32;
+                    for (j, &(_, _, dj)) in sibling_tuples.iter().enumerate() {
+                        if j != i {
+                            min_away = min_away.min(-cand.dot(dj));
+                        }
+                    }
+                    let sc = min_away + 0.4 * cand.dot(normals[ci]);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_f = cand;
+                    }
+                }
+                best_f
+            } else {
+                compute_best_label_dir(dir_i, i, &sibling_tuples, normals[ci])
+            };
 
             let branch_index = i + 1;
             let label_text = if branch_index == 1 {
@@ -942,6 +987,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             assembly_step: edge_step_lookup[ei],
             is_closing_strut: auto_closing_flags.get(ei).copied().unwrap_or(false),
             uses_closing_socket: edge_uses_closing_socket[ei],
+            edge_normal: edge_face_normals[ei].to_array(),
             status,
             status_note: note,
         });

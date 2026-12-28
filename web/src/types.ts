@@ -121,6 +121,7 @@ export interface SolvedEdge {
   assembly_step: number;
   is_closing_strut: boolean;
   uses_closing_socket: boolean;
+  edge_normal: [number, number, number];
   status: 'ok' | 'warn' | 'error';
   status_note: string;
 }

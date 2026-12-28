@@ -95,7 +95,8 @@ class StrutHubApp {
     ).join('');
     const presetOptions =
       TUBE_PRESETS.map((p) => `<option value="${p.id}">${p.name}</option>`).join('') +
-      `<option value="custom">Custom Stock Dimensions...</option>`;
+      `<option value="custom">Custom Dimensions…</option>`;
+    const chevronSvg = `<svg class="accordion-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 4 10 8 6 12"/></svg>`;
 
     app.innerHTML = `
       <header class="topbar">
@@ -130,10 +131,10 @@ class StrutHubApp {
         </div>
 
         <div class="header-actions">
-          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-tolerance test strip matching current profile, joint style &amp; crush ribs">Fit-Test Strip</button>
-          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock diagram">Guide</button>
-          <button id="btn-export-csv" class="btn">CSV</button>
-          <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto printer-bed 3MF plates">3MF Plates</button>
+          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-tolerance fit calibration strip">Fit Strip</button>
+          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock layout guide">Guide</button>
+          <button id="btn-export-csv" class="btn" title="Download cut list spreadsheet (.csv)">CSV</button>
+          <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto printer-bed 3MF plates">3MF</button>
           <button id="btn-export-zip" class="btn btn-primary">Export ZIP</button>
         </div>
       </header>
@@ -142,69 +143,36 @@ class StrutHubApp {
         <aside class="sidebar-left">
           <section class="panel-section">
             <div class="section-header">
-              <h2 class="section-title">1. Mesh Prep &amp; Simplification</h2>
-              <span class="section-meta" id="mesh-raw-meta">—</span>
-            </div>
-
-            <div class="field">
-              <div class="field-row">
-                <label for="in-coplanar">Coplanar Edge Merge</label>
-                <span class="field-val" id="val-coplanar">0.5°</span>
-              </div>
-              <input id="in-coplanar" type="range" min="0" max="20" step="0.5" value="0.5" />
-              <div class="hint-text">0° keeps all triangle diagonals for rigidity; &gt;1° drops flat-face diagonals.</div>
-            </div>
-
-            <div class="field">
-              <div class="field-row">
-                <label for="in-decimate">QEM Simplification (Max Faces)</label>
-                <span class="field-val" id="val-decimate">Full</span>
-              </div>
-              <input id="in-decimate" type="range" min="0" max="100" step="1" value="100" />
-            </div>
-
-            <div class="field">
-              <div class="field-row">
-                <label for="in-short-edge">Short-Edge Collapse</label>
-                <span class="field-val" id="val-short-edge">Off</span>
-              </div>
-              <input id="in-short-edge" type="range" min="0" max="10" step="0.5" value="0" />
-            </div>
-          </section>
-
-          <section class="panel-section">
-            <div class="section-header">
-              <h2 class="section-title">2. Scale, Stock &amp; Joint Geometry</h2>
+              <h2 class="section-title">Frame &amp; Stock</h2>
               <span class="section-meta" id="phys-dim-meta">—</span>
             </div>
 
             <div class="field">
               <div class="field-row">
-                <label for="in-target-size">Finished Model Size (Max Axis)</label>
+                <label for="in-target-size">Finished Size (Max Axis)</label>
                 <span class="field-val" id="val-target-size">2200 mm</span>
               </div>
               <input id="in-target-size" type="range" min="250" max="4500" step="25" value="2200" />
             </div>
 
             <div class="field">
-              <label for="in-preset" style="display:block;margin-bottom:4px;">Stock Material Preset</label>
+              <label for="in-preset" style="display:block;margin-bottom:4px;">Material Preset</label>
               <select id="in-preset" class="input-select">${presetOptions}</select>
             </div>
 
-            <div class="field field-grid">
-              <div>
-                <label for="in-joint-style">Joint Style</label>
-                <select id="in-joint-style" class="input-select">
-                  <option value="female_socket" selected>Female Socket</option>
-                  <option value="male_plug">Male Plug (Spigot)</option>
-                </select>
+            <div class="field">
+              <label style="display:block;margin-bottom:4px;">Joint Style</label>
+              <div class="seg-control" id="seg-joint-style" role="group" aria-label="Joint Style">
+                <button type="button" class="seg-btn active" data-val="female_socket">Female Socket</button>
+                <button type="button" class="seg-btn" data-val="male_plug">Male Plug</button>
               </div>
-              <div>
-                <label for="in-profile">Cross-Section</label>
-                <select id="in-profile" class="input-select">
-                  <option value="round" selected>Round Tube/Dowel</option>
-                  <option value="square">Square Tube/Wood</option>
-                </select>
+            </div>
+
+            <div class="field">
+              <label style="display:block;margin-bottom:4px;">Tube Cross-Section</label>
+              <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Cross-Section">
+                <button type="button" class="seg-btn active" data-val="round">Round Tube</button>
+                <button type="button" class="seg-btn" data-val="square">Square Tube</button>
               </div>
             </div>
 
@@ -225,7 +193,7 @@ class StrutHubApp {
                 <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
               </div>
               <div style="display:flex;align-items:flex-end;">
-                <div class="hint-text" style="margin:0;">Peg diameter = ID − Clearance (flush OD shoulder).</div>
+                <div class="hint-text" style="margin:0;">Peg = ID − Clearance (flush OD collar).</div>
               </div>
             </div>
 
@@ -233,9 +201,9 @@ class StrutHubApp {
               <div>
                 <label for="in-ribs">Crush Ribs</label>
                 <select id="in-ribs" class="input-select">
-                  <option value="0">Off (Smooth Fit)</option>
-                  <option value="4" selected>4 Ribs (Recommended)</option>
-                  <option value="6">6 Ribs (Heavy Grip)</option>
+                  <option value="0">Off (Smooth)</option>
+                  <option value="4" selected>4 Ribs (Grip)</option>
+                  <option value="6">6 Ribs (Heavy)</option>
                   <option value="8">8 Ribs (Fine)</option>
                 </select>
               </div>
@@ -244,98 +212,142 @@ class StrutHubApp {
                 <input id="in-rib-h" class="input-num" type="number" step="0.05" min="0.15" max="0.85" value="0.35" />
               </div>
             </div>
-
-            <div class="field field-grid">
-              <div>
-                <label for="in-wall">Socket Wall (mm)</label>
-                <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
-              </div>
-              <div>
-                <label for="in-engage">Engagement (mm)</label>
-                <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
-              </div>
-            </div>
-
-            <div class="field field-grid">
-              <div>
-                <label for="in-fillet">Hub Fillet (mm)</label>
-                <input id="in-fillet" class="input-num" type="number" step="0.5" min="1" max="20" value="6.5" />
-              </div>
-              <div>
-                <label for="in-fastener">Bolt Hole (mm)</label>
-                <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
-              </div>
-            </div>
-
-            <div class="field">
-              <label for="in-quality" style="display:block;margin-bottom:4px;">3D Print Mesh Resolution</label>
-              <select id="in-quality" class="input-select">
-                <option value="0" selected>Auto (Balanced Print Quality)</option>
-                <option value="0.65">Fast Draft (0.65 mm pitch)</option>
-                <option value="0.45">Standard Print (0.45 mm pitch)</option>
-                <option value="0.35">Fine Detail (0.35 mm pitch)</option>
-              </select>
-            </div>
-
-            <label class="checkbox-row">
-              <input id="in-closing-sockets" type="checkbox" />
-              <span>Open-C Closing Sockets <span class="pill pill-teal" id="closing-count-pill" style="margin-left:4px;">Off</span></span>
-            </label>
-            <label class="checkbox-row">
-              <input id="in-merge-bridges" type="checkbox" />
-              <span>Merge Colliding Short Edges (Bridge Hubs)</span>
-            </label>
-            <label class="checkbox-row">
-              <input id="in-template-mode" type="checkbox" />
-              <span>Symmetric Template Mode <span class="pill pill-info" id="sym-savings-pill" style="margin-left:4px;">—</span></span>
-            </label>
-            <label class="checkbox-row">
-              <input id="in-labels" type="checkbox" checked />
-              <span>Debossed Labels (<code>C#-1</code> / <code>T#-1</code>, <code>2, 3…</code>)</span>
-            </label>
-            <label class="checkbox-row">
-              <input id="in-b1ring" type="checkbox" checked />
-              <span>Branch-1 Tactile Orientation Ring</span>
-            </label>
-            <label class="checkbox-row">
-              <input id="in-flatbase" type="checkbox" checked />
-              <span>Auto-Orient + Flat Print-Bed Pad</span>
-            </label>
           </section>
 
-          <section class="panel-section">
-            <div class="section-header">
-              <h2 class="section-title">3. Stock Pipe &amp; Bed</h2>
-            </div>
-            <div class="field field-grid">
-              <div>
-                <label for="in-stock">Raw Pipe (mm)</label>
-                <input id="in-stock" class="input-num" type="number" step="50" min="300" max="12000" value="3048" />
+          <details class="accordion" id="acc-socket-opts">
+            <summary class="accordion-summary">
+              <span class="accordion-left">${chevronSvg}<span class="section-title">Connector &amp; Print</span></span>
+              <span class="section-meta" id="meta-socket-opts">3.2mm · Auto</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="field field-grid">
+                <div>
+                  <label for="in-wall">Wall (mm)</label>
+                  <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
+                </div>
+                <div>
+                  <label for="in-engage">Depth (mm)</label>
+                  <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
+                </div>
               </div>
-              <div>
-                <label for="in-kerf">Saw Kerf (mm)</label>
-                <input id="in-kerf" class="input-num" type="number" step="0.5" min="0" max="10" value="3.0" />
-              </div>
-            </div>
-            <div class="field field-grid">
-              <div>
-                <label for="in-bed">Printer Bed (mm)</label>
-                <input id="in-bed" class="input-num" type="number" step="10" min="120" max="600" value="220" />
-              </div>
-              <div>
-                <label for="in-grouptol">Group Tol (mm)</label>
-                <input id="in-grouptol" class="input-num" type="number" step="0.1" min="0.1" max="5" value="0.5" />
-              </div>
-            </div>
-          </section>
 
-          <section class="panel-section">
+              <div class="field field-grid">
+                <div>
+                  <label for="in-fillet">Hub Fillet (mm)</label>
+                  <input id="in-fillet" class="input-num" type="number" step="0.5" min="1" max="20" value="6.5" />
+                </div>
+                <div>
+                  <label for="in-fastener">Bolt Hole (mm)</label>
+                  <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="in-quality" style="display:block;margin-bottom:4px;">3D Print Resolution</label>
+                <select id="in-quality" class="input-select">
+                  <option value="0" selected>Auto (Balanced Print Quality)</option>
+                  <option value="0.65">Fast Draft (0.65 mm)</option>
+                  <option value="0.45">Standard Print (0.45 mm)</option>
+                  <option value="0.35">Fine Detail (0.35 mm)</option>
+                </select>
+              </div>
+
+              <label class="checkbox-row">
+                <input id="in-closing-sockets" type="checkbox" />
+                <span>Open-C Closing Sockets <span class="pill pill-teal" id="closing-count-pill" style="margin-left:4px;">Off</span></span>
+              </label>
+              <label class="checkbox-row">
+                <input id="in-merge-bridges" type="checkbox" />
+                <span>Merge Colliding Short Edges</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="in-template-mode" type="checkbox" />
+                <span>Symmetric Templates <span class="pill pill-info" id="sym-savings-pill" style="margin-left:4px;">—</span></span>
+              </label>
+              <label class="checkbox-row">
+                <input id="in-labels" type="checkbox" checked />
+                <span>Debossed Labels (<code>C#-1</code>, <code>2, 3…</code>)</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="in-b1ring" type="checkbox" checked />
+                <span>Branch-1 Tactile Ring</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="in-flatbase" type="checkbox" checked />
+                <span>Auto-Orient + Flat Base Pad</span>
+              </label>
+            </div>
+          </details>
+
+          <details class="accordion" id="acc-mesh-prep">
+            <summary class="accordion-summary">
+              <span class="accordion-left">${chevronSvg}<span class="section-title">Mesh Simplification</span></span>
+              <span class="section-meta" id="mesh-raw-meta">—</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="field">
+                <div class="field-row">
+                  <label for="in-coplanar">Coplanar Edge Merge</label>
+                  <span class="field-val" id="val-coplanar">0.5°</span>
+                </div>
+                <input id="in-coplanar" type="range" min="0" max="20" step="0.5" value="0.5" />
+                <div class="hint-text">0° keeps triangle diagonals for rigidity; &gt;1° drops flat diagonals.</div>
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label for="in-decimate">QEM Simplification</label>
+                  <span class="field-val" id="val-decimate">Full</span>
+                </div>
+                <input id="in-decimate" type="range" min="0" max="100" step="1" value="100" />
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label for="in-short-edge">Short-Edge Collapse</label>
+                  <span class="field-val" id="val-short-edge">Off</span>
+                </div>
+                <input id="in-short-edge" type="range" min="0" max="10" step="0.5" value="0" />
+              </div>
+            </div>
+          </details>
+
+          <details class="accordion" id="acc-stock-bed">
+            <summary class="accordion-summary">
+              <span class="accordion-left">${chevronSvg}<span class="section-title">Stock Pipe &amp; Bed</span></span>
+              <span class="section-meta" id="meta-stock-bed">3048mm · 220mm</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="field field-grid">
+                <div>
+                  <label for="in-stock">Raw Pipe (mm)</label>
+                  <input id="in-stock" class="input-num" type="number" step="50" min="300" max="12000" value="3048" />
+                </div>
+                <div>
+                  <label for="in-kerf">Saw Kerf (mm)</label>
+                  <input id="in-kerf" class="input-num" type="number" step="0.5" min="0" max="10" value="3.0" />
+                </div>
+              </div>
+              <div class="field field-grid">
+                <div>
+                  <label for="in-bed">Printer Bed (mm)</label>
+                  <input id="in-bed" class="input-num" type="number" step="10" min="120" max="600" value="220" />
+                </div>
+                <div>
+                  <label for="in-grouptol">Group Tol (mm)</label>
+                  <input id="in-grouptol" class="input-num" type="number" step="0.1" min="0.1" max="5" value="0.5" />
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <section class="panel-section" style="border-bottom:none;">
             <div class="section-header">
-              <h2 class="section-title">4. Feasibility &amp; Stability</h2>
+              <h2 class="section-title">Checks &amp; Stability</h2>
               <span class="pill pill-ok" id="stability-pill">—</span>
             </div>
             <div class="diag-list" id="diag-list">
-              <div class="hint-text">Analyzing structure...</div>
+              <div class="hint-text">Analyzing structure…</div>
             </div>
           </section>
         </aside>
@@ -345,11 +357,12 @@ class StrutHubApp {
 
           <div class="viewport-overlay-top">
             <div class="viewport-toolbar">
-              <button class="toggle-chip active" id="tog-ghost">Ghost Surface</button>
+              <button class="toggle-chip active" id="tog-ghost">Ghost</button>
               <button class="toggle-chip active" id="tog-labels">IDs</button>
               <button class="toggle-chip" id="tog-xray">X-Ray</button>
-              <button class="toggle-chip" id="tog-stability">Stability / CoM</button>
-              <button class="toggle-chip" id="btn-fit-cam">Reset View</button>
+              <button class="toggle-chip" id="tog-stability">Stability</button>
+              <button class="toggle-chip" id="tog-build-order" title="Step through rigid bottom-up assembly sequence">Build Order</button>
+              <button class="toggle-chip" id="btn-fit-cam">Reset</button>
             </div>
             <div class="viewport-toolbar" style="padding: 4px 10px; font-family: var(--font-mono); font-size: 11px;" id="model-filename-pill">
               geodesic_dome.stl
@@ -357,13 +370,16 @@ class StrutHubApp {
           </div>
 
           <div class="viewport-overlay-bottom">
-            <div class="assembly-scrubber" id="assembly-scrubber">
-              <button class="btn btn-sm" id="btn-step-play" title="Play step-by-step bottom-up assembly order">▶ Play</button>
+            <div class="viewport-hint" id="viewport-hint">
+              Click any hub or strut to inspect · Drag to orbit · Toggle <strong>Build Order</strong> for assembly steps
+            </div>
+            <div class="assembly-scrubber hidden" id="assembly-scrubber">
+              <button class="btn btn-sm" id="btn-step-play" title="Play rigid-first bottom-up assembly order">▶ Play</button>
               <button class="btn btn-sm" id="btn-step-prev" aria-label="Previous assembly step">◀</button>
-              <input id="in-step-slider" class="scrubber-slider" type="range" min="0" max="60" value="60" />
+              <input id="in-step-slider" class="scrubber-slider" type="range" min="1" max="60" value="1" />
               <button class="btn btn-sm" id="btn-step-next" aria-label="Next assembly step">▶</button>
               <button class="btn btn-sm" id="btn-step-full" title="Show full completed frame">Full</button>
-              <span class="scrubber-info" id="scrubber-info">Full Frame · Click any hub or strut</span>
+              <span class="scrubber-info" id="scrubber-info">Step 1</span>
             </div>
           </div>
         </section>
@@ -379,7 +395,7 @@ class StrutHubApp {
             <div class="inspector-viewer-wrap" id="inspector-viewer-wrap">
               <div class="inspector-canvas" id="connector-canvas"></div>
               <div class="inspector-overlay-top">
-                <span class="inspector-badge" id="inspector-stl-badge">C1 · Generating...</span>
+                <span class="inspector-badge" id="inspector-stl-badge">C1 · Generating…</span>
                 <div style="display:flex;gap:5px;">
                   <button class="btn btn-sm" id="btn-toggle-wire">Wire</button>
                   <button class="btn btn-sm" id="btn-expand-inspector">Expand</button>
@@ -394,7 +410,7 @@ class StrutHubApp {
             <div class="connector-selector-bar">
               <div style="display:flex;align-items:center;gap:5px;min-width:0;">
                 <button class="btn btn-sm" id="btn-prev-conn" aria-label="Previous connector">◀</button>
-                <select id="connector-select" class="select-compact" style="height:27px;max-width:138px;font-family:var(--font-mono);font-weight:600;"></select>
+                <select id="connector-select" class="select-compact" style="height:27px;max-width:142px;font-family:var(--font-mono);font-weight:600;"></select>
                 <button class="btn btn-sm" id="btn-next-conn" aria-label="Next connector">▶</button>
               </div>
               <div style="display:flex;gap:5px;">
@@ -425,23 +441,25 @@ class StrutHubApp {
                 <tbody id="branch-tbody"></tbody>
               </table>
 
-              <div id="template-groups-wrap" style="margin-top:14px;">
-                <div class="section-header" style="margin-bottom:6px;">
-                  <h3 class="section-title">SO(3) Congruent Templates</h3>
+              <details class="sub-accordion" id="acc-templates">
+                <summary>
+                  <span class="section-title">SO(3) Congruent Templates</span>
                   <span class="section-meta" id="templates-meta">—</span>
+                </summary>
+                <div class="sub-accordion-body">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Template</th>
+                        <th>Way</th>
+                        <th>Qty</th>
+                        <th>Instances</th>
+                      </tr>
+                    </thead>
+                    <tbody id="templates-tbody"></tbody>
+                  </table>
                 </div>
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Template</th>
-                      <th>Way</th>
-                      <th>Qty</th>
-                      <th>Instances</th>
-                    </tr>
-                  </thead>
-                  <tbody id="templates-tbody"></tbody>
-                </table>
-              </div>
+              </details>
             </div>
           </div>
 
@@ -464,7 +482,7 @@ class StrutHubApp {
               </table>
 
               <div class="section-header" style="margin:16px 0 6px;">
-                <h3 class="section-title">Individual Strut Wiring (Ordered)</h3>
+                <h3 class="section-title">Rigid Build Order &amp; Wiring</h3>
                 <span class="section-meta">Click row to locate</span>
               </div>
               <table class="data-table">
@@ -628,18 +646,20 @@ class StrutHubApp {
       this.scheduleSolve();
     });
 
-    const inJointStyle = document.getElementById('in-joint-style') as HTMLSelectElement;
-    inJointStyle.addEventListener('change', () => {
-      this.frameParams.joint_style = inJointStyle.value as JointStyle;
-      this.syncProfileLabels();
-      this.scheduleSolve();
+    document.querySelectorAll<HTMLButtonElement>('#seg-joint-style .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.frameParams.joint_style = btn.dataset.val as JointStyle;
+        this.syncProfileLabels();
+        this.scheduleSolve();
+      });
     });
 
-    const inProfile = document.getElementById('in-profile') as HTMLSelectElement;
-    inProfile.addEventListener('change', () => {
-      this.frameParams.tube_profile = inProfile.value as TubeProfile;
-      this.syncProfileLabels();
-      this.scheduleSolve();
+    document.querySelectorAll<HTMLButtonElement>('#seg-profile .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.frameParams.tube_profile = btn.dataset.val as TubeProfile;
+        this.syncProfileLabels();
+        this.scheduleSolve();
+      });
     });
 
     // Crush Ribs
@@ -661,6 +681,7 @@ class StrutHubApp {
     const inQuality = document.getElementById('in-quality') as HTMLSelectElement;
     inQuality.addEventListener('change', () => {
       this.frameParams.voxel_size_mm = parseFloat(inQuality.value) || 0.0;
+      this.syncAccordionSummaries();
       this.stlCache.clear();
       void this.refreshConnectorPreview();
     });
@@ -681,6 +702,8 @@ class StrutHubApp {
     const inTemplate = document.getElementById('in-template-mode') as HTMLInputElement;
     inTemplate.addEventListener('change', () => {
       this.frameParams.template_mode = inTemplate.checked;
+      const accTpl = document.getElementById('acc-templates') as HTMLDetailsElement | null;
+      if (accTpl && inTemplate.checked) accTpl.open = true;
       this.scheduleSolve();
     });
 
@@ -691,6 +714,7 @@ class StrutHubApp {
         if (!Number.isFinite(v)) return;
         (this.frameParams[key] as number) = v;
         if (setCustomPreset) inPreset.value = 'custom';
+        this.syncAccordionSummaries();
         this.scheduleSolve();
       });
     };
@@ -741,6 +765,21 @@ class StrutHubApp {
     togStab.addEventListener('click', () => {
       const active = togStab.classList.toggle('active');
       this.assemblyView.setDisplayOptions({ stability: active });
+    });
+
+    const togBuildOrder = document.getElementById('tog-build-order')!;
+    togBuildOrder.addEventListener('click', () => {
+      const active = togBuildOrder.classList.toggle('active');
+      const scrubber = document.getElementById('assembly-scrubber')!;
+      const hint = document.getElementById('viewport-hint')!;
+      scrubber.classList.toggle('hidden', !active);
+      hint.classList.toggle('hidden', active);
+      this.stopAssemblyPlayback();
+      if (active) {
+        this.setAssemblyStep(1);
+      } else {
+        this.setAssemblyStep(null);
+      }
     });
 
     document.getElementById('btn-fit-cam')!.addEventListener('click', () => {
@@ -859,10 +898,28 @@ class StrutHubApp {
   private syncProfileLabels(): void {
     const isMale = this.frameParams.joint_style === 'male_plug';
     const isSq = this.frameParams.tube_profile === 'square';
+    document.querySelectorAll<HTMLButtonElement>('#seg-joint-style .seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.val === this.frameParams.joint_style);
+    });
+    document.querySelectorAll<HTMLButtonElement>('#seg-profile .seg-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.val === this.frameParams.tube_profile);
+    });
     document.getElementById('row-pipe-id')!.style.display = isMale ? 'grid' : 'none';
     document.getElementById('lbl-od')!.textContent = isSq ? 'Outer Width (mm)' : 'Outer Dia (mm)';
     document.getElementById('lbl-id')!.textContent = isSq ? 'Inner Width (mm)' : 'Inner Dia (mm)';
     (document.getElementById('in-closing-sockets') as HTMLInputElement).disabled = isMale;
+  }
+
+  private syncAccordionSummaries(): void {
+    const qual = this.frameParams.voxel_size_mm > 0 ? `${this.frameParams.voxel_size_mm}mm` : 'Auto';
+    const metaSock = document.getElementById('meta-socket-opts');
+    if (metaSock) {
+      metaSock.textContent = `${this.frameParams.wall_thickness_mm.toFixed(1)}mm · ${qual}`;
+    }
+    const metaStock = document.getElementById('meta-stock-bed');
+    if (metaStock) {
+      metaStock.textContent = `${Math.round(this.frameParams.stock_length_mm)}mm · ${Math.round(this.frameParams.printer_bed_mm)}mm`;
+    }
   }
 
   private syncInputsFromParams(): void {
@@ -870,10 +927,6 @@ class StrutHubApp {
       this.frameParams.target_size_mm,
     );
     document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
-    (document.getElementById('in-joint-style') as HTMLSelectElement).value =
-      this.frameParams.joint_style;
-    (document.getElementById('in-profile') as HTMLSelectElement).value =
-      this.frameParams.tube_profile;
     (document.getElementById('in-od') as HTMLInputElement).value = String(this.frameParams.pipe_od_mm);
     (document.getElementById('in-id') as HTMLInputElement).value = String(this.frameParams.pipe_id_mm);
     (document.getElementById('in-clear') as HTMLInputElement).value = String(
@@ -892,6 +945,7 @@ class StrutHubApp {
       this.frameParams.stock_length_mm,
     );
     this.syncProfileLabels();
+    this.syncAccordionSummaries();
   }
 
   private setAssemblyStep(step: number | null): void {
@@ -903,20 +957,20 @@ class StrutHubApp {
 
     if (step === null || !this.frame || max === 0) {
       slider.value = String(max);
-      info.textContent = 'Full Frame · Click any hub or strut';
+      info.textContent = `Full Frame (${max} struts)`;
       return;
     }
 
     slider.value = String(step);
     const st = this.frame.assembly_steps[step - 1];
     const edge = st ? this.frame.edges[st.edge_index] : null;
-    if (edge) {
+    if (edge && st) {
       const tag = edge.uses_closing_socket
-        ? ' [OPEN-C]'
-        : edge.is_closing_strut
-          ? ' [LOOP]'
-          : '';
-      info.textContent = `Step ${step}/${max} · ${edge.id} (${edge.cut_length_mm.toFixed(1)} mm) · ${edge.from_connector_id}.${edge.from_branch}↔${edge.to_connector_id}.${edge.to_branch}${tag}`;
+        ? ' · OPEN-C'
+        : st.new_connectors.length === 0
+          ? ' · LOCK'
+          : ` · +${st.new_connectors.map((ci) => this.frame!.connectors[ci]?.id ?? '').join(',')}`;
+      info.textContent = `Step ${step}/${max} · ${edge.from_connector_id}.${edge.from_branch}↔${edge.to_connector_id}.${edge.to_branch} (${edge.cut_length_mm.toFixed(0)}mm)${tag}`;
     }
   }
 
@@ -1010,9 +1064,11 @@ class StrutHubApp {
       document.getElementById('model-filename-pill')!.textContent = this.currentModelName;
       const st = this.graph.stats;
       document.getElementById('mesh-raw-meta')!.textContent =
-        `${st.active_vertices}V / ${st.active_edges}E (raw ${st.raw_triangles}T)`;
+        `${st.active_vertices}V · ${st.active_edges}E`;
 
       if (st.active_vertices > 250 && this.prepParams.target_triangles === 0) {
+        const accMesh = document.getElementById('acc-mesh-prep') as HTMLDetailsElement | null;
+        if (accMesh) accMesh.open = true;
         this.prepParams.target_triangles = 180;
         const pct = Math.max(5, Math.min(95, Math.round((180 / Math.max(1, st.raw_triangles)) * 100)));
         (document.getElementById('in-decimate') as HTMLInputElement).value = String(pct);
@@ -1022,6 +1078,9 @@ class StrutHubApp {
           this.currentModelName,
           this.prepParams,
         );
+        const st2 = this.graph.stats;
+        document.getElementById('mesh-raw-meta')!.textContent =
+          `${st2.active_vertices}V · ${st2.active_edges}E`;
       }
 
       await this.runSolveOnly(refitCamera);
@@ -1042,12 +1101,18 @@ class StrutHubApp {
         Math.max(0, this.frame.connectors.length - 1),
       );
 
-      // Reset scrubber range
+      // Reset scrubber range; keep step active if Build Order mode is currently toggled ON
       const slider = document.getElementById('in-step-slider') as HTMLInputElement;
       const maxSteps = Math.max(1, this.frame.assembly_steps.length);
       slider.min = '1';
       slider.max = String(maxSteps);
-      this.setAssemblyStep(null);
+      const buildOrderOn = document.getElementById('tog-build-order')?.classList.contains('active');
+      if (buildOrderOn) {
+        const nextStep = this.assemblyStep === null ? 1 : Math.min(this.assemblyStep, maxSteps);
+        this.setAssemblyStep(nextStep);
+      } else {
+        this.setAssemblyStep(null);
+      }
 
       this.assemblyView.updateFrame(this.graph, this.frame, this.frameParams, refitCamera);
       this.renderMetricsAndDiagnostics();
