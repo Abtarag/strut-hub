@@ -1,0 +1,351 @@
+pub mod math;
+pub mod mesh;
+pub mod solid;
+pub mod solver;
+
+use crate::mesh::decimate::simplify_mesh;
+use crate::mesh::graph::{build_prepared_graph, weld_mesh, MeshPrepParams, PreparedGraph};
+use crate::mesh::io::{generate_sample_stl, parse_mesh, write_binary_stl};
+use crate::solid::mesher::{choose_voxel_size, extract_surface_nets};
+use crate::solid::sdf::{ConnectorSdf, FitGaugeSdf};
+use crate::solver::{solve_frame, ConnectorSpec, FrameParams};
+
+fn analyze_mesh_inner(bytes: &[u8], filename: &str, prep_json: &str) -> Result<String, String> {
+    let prep: MeshPrepParams = if prep_json.trim().is_empty() {
+        MeshPrepParams::default()
+    } else {
+        serde_json::from_str(prep_json).map_err(|e| format!("Invalid prep params: {e}"))?
+    };
+
+    let raw = parse_mesh(bytes, filename)?;
+    let raw_v = raw.vertices.len();
+    let raw_t = raw.triangles.len();
+
+    let (welded_v, welded_t, explicit_e) = weld_mesh(&raw);
+    let (final_v, final_t) = if prep.target_triangles > 0 || prep.min_edge_ratio > 0.0 {
+        simplify_mesh(&welded_v, &welded_t, prep.target_triangles, prep.min_edge_ratio)
+    } else {
+        (welded_v, welded_t)
+    };
+
+    let graph = build_prepared_graph(
+        raw_v,
+        raw_t,
+        final_v,
+        final_t,
+        explicit_e,
+        prep.coplanar_angle_deg,
+    );
+
+    serde_json::to_string(&graph).map_err(|e| format!("Serialization error: {e}"))
+}
+
+fn solve_frame_inner(graph_json: &str, params_json: &str) -> Result<String, String> {
+    let graph: PreparedGraph =
+        serde_json::from_str(graph_json).map_err(|e| format!("Invalid graph JSON: {e}"))?;
+    let params: FrameParams = if params_json.trim().is_empty() {
+        FrameParams::default()
+    } else {
+        serde_json::from_str(params_json).map_err(|e| format!("Invalid frame params: {e}"))?
+    };
+
+    let solved = solve_frame(&graph, &params)?;
+    serde_json::to_string(&solved).map_err(|e| format!("Serialization error: {e}"))
+}
+
+fn generate_connector_stl_inner(connector_json: &str, params_json: &str) -> Result<Vec<u8>, String> {
+    let spec: ConnectorSpec =
+        serde_json::from_str(connector_json).map_err(|e| format!("Invalid connector JSON: {e}"))?;
+    let params: FrameParams =
+        serde_json::from_str(params_json).map_err(|e| format!("Invalid frame params: {e}"))?;
+
+    let sdf = ConnectorSdf::from_spec(&spec, &params);
+    let voxel = choose_voxel_size(&sdf, params.voxel_size_mm);
+    let mesh = extract_surface_nets(&sdf, voxel);
+
+    if mesh.triangles.is_empty() {
+        return Err("Failed to extract connector surface mesh.".to_string());
+    }
+
+    Ok(write_binary_stl(&spec.id, &mesh.vertices, &mesh.triangles))
+}
+
+fn generate_fit_gauge_stl_inner(params_json: &str) -> Result<Vec<u8>, String> {
+    let params: FrameParams =
+        serde_json::from_str(params_json).map_err(|e| format!("Invalid frame params: {e}"))?;
+
+    let sdf = FitGaugeSdf::new(&params);
+    let voxel = if params.voxel_size_mm > 0.15 {
+        params.voxel_size_mm.clamp(0.25, 0.55)
+    } else {
+        0.40
+    };
+    let mesh = extract_surface_nets(&sdf, voxel);
+    if mesh.triangles.is_empty() {
+        return Err("Failed to extract fit-test gauge mesh.".to_string());
+    }
+
+    Ok(write_binary_stl("Fit-Test-Gauge", &mesh.vertices, &mesh.triangles))
+}
+
+#[cfg(feature = "wasm-bindgen")]
+mod wasm_api {
+    use super::*;
+    use wasm_bindgen::prelude::*;
+
+    /// Parse an STL or OBJ file, weld vertices, optionally simplify via QEM & short-edge collapse,
+    /// and merge coplanar faces to produce a clean strut graph JSON.
+    #[wasm_bindgen]
+    pub fn analyze_mesh(bytes: &[u8], filename: &str, prep_json: &str) -> Result<String, JsValue> {
+        analyze_mesh_inner(bytes, filename, prep_json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Generate a built-in sample STL ("icosahedron", "geodesic_dome", "cube", "pyramid", "octahedron", "faceted_vase").
+    #[wasm_bindgen]
+    pub fn get_sample_stl(name: &str) -> Result<Vec<u8>, JsValue> {
+        generate_sample_stl(name).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Solve connector offsets, compensated cut lengths, collision diagnostics, canonical C{id}/branch labels,
+    /// cut-length groups, and 1D stock pipe plan.
+    #[wasm_bindgen]
+    pub fn solve_frame_json(graph_json: &str, params_json: &str) -> Result<String, JsValue> {
+        solve_frame_inner(graph_json, params_json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Generate a watertight, auto-oriented, smoothly filleted, debossed-labeled binary STL for a single connector.
+    #[wasm_bindgen]
+    pub fn generate_connector_stl(connector_json: &str, params_json: &str) -> Result<Vec<u8>, JsValue> {
+        generate_connector_stl_inner(connector_json, params_json).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Generate a 5-socket Fit-Test Calibration Strip binary STL (`-0.1, 0.0, +0.15, +0.30, +0.45 mm`).
+    #[wasm_bindgen]
+    pub fn generate_fit_gauge_stl(params_json: &str) -> Result<Vec<u8>, JsValue> {
+        generate_fit_gauge_stl_inner(params_json).map_err(|e| JsValue::from_str(&e))
+    }
+}
+
+#[cfg(feature = "wasm-bindgen")]
+pub use wasm_api::*;
+
+/// Raw linear-memory C-ABI exports compiled without `wasm-bindgen` for Binaryen `wasm2js`,
+/// providing a 100% pure-JS fallback in strict-CSP environments that block WebAssembly.Module.
+#[cfg(not(feature = "wasm-bindgen"))]
+mod raw_ffi {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
+    static LAST_IS_ERR: AtomicU32 = AtomicU32::new(0);
+
+    #[no_mangle]
+    pub extern "C" fn ffi_alloc(len: usize) -> *mut u8 {
+        let mut buf = Vec::<u8>::with_capacity(len.max(1));
+        let ptr = buf.as_mut_ptr();
+        std::mem::forget(buf);
+        ptr
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_free(ptr: *mut u8, len: usize) {
+        if !ptr.is_null() {
+            let cap = len.max(1);
+            let _ = Vec::from_raw_parts(ptr, 0, cap);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn ffi_last_len() -> usize {
+        LAST_LEN.load(Ordering::Relaxed)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn ffi_last_is_err() -> u32 {
+        LAST_IS_ERR.load(Ordering::Relaxed)
+    }
+
+    fn return_result(res: Result<Vec<u8>, String>) -> *mut u8 {
+        let (mut bytes, is_err) = match res {
+            Ok(b) => (b, 0u32),
+            Err(msg) => (msg.into_bytes(), 1u32),
+        };
+        bytes.shrink_to_fit();
+        let len = bytes.len();
+        let ptr = bytes.as_mut_ptr();
+        std::mem::forget(bytes);
+        LAST_LEN.store(len, Ordering::Relaxed);
+        LAST_IS_ERR.store(is_err, Ordering::Relaxed);
+        ptr
+    }
+
+    unsafe fn slice_from(ptr: *const u8, len: usize) -> &'static [u8] {
+        if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(ptr, len)
+        }
+    }
+
+    unsafe fn str_from(ptr: *const u8, len: usize) -> String {
+        String::from_utf8_lossy(slice_from(ptr, len)).into_owned()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_get_sample_stl(name_ptr: *const u8, name_len: usize) -> *mut u8 {
+        let name = str_from(name_ptr, name_len);
+        return_result(generate_sample_stl(&name))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_analyze_mesh(
+        bytes_ptr: *const u8,
+        bytes_len: usize,
+        fname_ptr: *const u8,
+        fname_len: usize,
+        prep_ptr: *const u8,
+        prep_len: usize,
+    ) -> *mut u8 {
+        let bytes = slice_from(bytes_ptr, bytes_len);
+        let fname = str_from(fname_ptr, fname_len);
+        let prep = str_from(prep_ptr, prep_len);
+        return_result(analyze_mesh_inner(bytes, &fname, &prep).map(|s| s.into_bytes()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_solve_frame(
+        graph_ptr: *const u8,
+        graph_len: usize,
+        params_ptr: *const u8,
+        params_len: usize,
+    ) -> *mut u8 {
+        let graph = str_from(graph_ptr, graph_len);
+        let params = str_from(params_ptr, params_len);
+        return_result(solve_frame_inner(&graph, &params).map(|s| s.into_bytes()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_generate_connector_stl(
+        conn_ptr: *const u8,
+        conn_len: usize,
+        params_ptr: *const u8,
+        params_len: usize,
+    ) -> *mut u8 {
+        let conn = str_from(conn_ptr, conn_len);
+        let params = str_from(params_ptr, params_len);
+        return_result(generate_connector_stl_inner(&conn, &params))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn ffi_generate_fit_gauge_stl(
+        params_ptr: *const u8,
+        params_len: usize,
+    ) -> *mut u8 {
+        let params = str_from(params_ptr, params_len);
+        return_result(generate_fit_gauge_stl_inner(&params))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_hash::FxHashMap;
+
+    #[test]
+    fn test_cube_coplanar_merge_and_cut_lengths() {
+        let stl = generate_sample_stl("cube").unwrap();
+        let raw = parse_mesh(&stl, "cube.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 2.0);
+        assert_eq!(graph.stats.active_vertices, 8);
+        assert_eq!(graph.stats.active_edges, 12);
+        assert_eq!(graph.stats.dropped_coplanar_edges, 6);
+
+        let params = FrameParams {
+            target_size_mm: 1000.0,
+            pipe_od_mm: 20.0,
+            fit_clearance_mm: 0.4,
+            wall_thickness_mm: 3.0,
+            engagement_depth_mm: 25.0,
+            extra_clearance_mm: 0.0,
+            ..FrameParams::default()
+        };
+        let solved = solve_frame(&graph, &params).unwrap();
+        assert_eq!(solved.connectors.len(), 8);
+        assert_eq!(solved.edges.len(), 12);
+        for e in &solved.edges {
+            assert!((e.raw_length_mm - 1000.0).abs() < 0.1);
+            assert!(e.cut_length_mm < 980.0 && e.cut_length_mm > 950.0);
+            assert!((e.cut_length_mm - (e.raw_length_mm - e.from_offset_mm - e.to_offset_mm)).abs() < 0.05);
+            assert_eq!(e.status, "ok");
+        }
+        for c in &solved.connectors {
+            assert_eq!(c.branches[0].label_text, format!("{}-1", c.id));
+            assert_eq!(c.branches[1].label_text, "2");
+            assert_eq!(c.branches[2].label_text, "3");
+        }
+    }
+
+    #[test]
+    fn test_connector_sdf_watertight_manifold_and_positive_volume() {
+        let stl = generate_sample_stl("icosahedron").unwrap();
+        let raw = parse_mesh(&stl, "ico.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 1.0);
+        let params = FrameParams {
+            target_size_mm: 1200.0,
+            voxel_size_mm: 0.65,
+            ..FrameParams::default()
+        };
+        let solved = solve_frame(&graph, &params).unwrap();
+        let sdf = ConnectorSdf::from_spec(&solved.connectors[0], &params);
+        let mesh = extract_surface_nets(&sdf, 0.65);
+
+        assert!(mesh.triangles.len() > 2000, "Expected rich connector mesh, got {}", mesh.triangles.len());
+
+        let mut edge_counts: FxHashMap<(u32, u32), i32> = FxHashMap::default();
+        let mut signed_vol = 0.0_f64;
+        for &[a, b, c] in &mesh.triangles {
+            *edge_counts.entry((a, b)).or_insert(0) += 1;
+            *edge_counts.entry((b, c)).or_insert(0) += 1;
+            *edge_counts.entry((c, a)).or_insert(0) += 1;
+
+            let va = mesh.vertices[a as usize];
+            let vb = mesh.vertices[b as usize];
+            let vc = mesh.vertices[c as usize];
+            signed_vol += va.dot(vb.cross(vc)) as f64 / 6.0;
+        }
+
+        let mut unpaired_boundary = 0usize;
+        let mut saddle_pinches = 0usize;
+        for (&(u, v), &cnt) in &edge_counts {
+            let opp = edge_counts.get(&(v, u)).copied().unwrap_or(0);
+            if cnt != opp {
+                unpaired_boundary += 1;
+            }
+            if cnt > 1 {
+                saddle_pinches += 1;
+            }
+        }
+        assert_eq!(
+            unpaired_boundary, 0,
+            "Mesh must be 100% closed & consistently oriented with zero boundary holes!"
+        );
+        assert!(
+            saddle_pinches < 64,
+            "Unexpectedly high saddle pinches: {}",
+            saddle_pinches
+        );
+        assert!(signed_vol > 1000.0, "Outward winding volume must be positive, got {}", signed_vol);
+    }
+
+    #[test]
+    fn test_qem_decimation_reduces_triangles() {
+        let stl = generate_sample_stl("geodesic_dome").unwrap();
+        let raw = parse_mesh(&stl, "dome.stl").unwrap();
+        let (wv, wt, _ee) = weld_mesh(&raw);
+        assert!(wt.len() > 30);
+        let (_sv, st) = simplify_mesh(&wv, &wt, 16, 0.0);
+        assert!(st.len() <= 16 && st.len() >= 4, "Decimated to {} tris", st.len());
+    }
+}

@@ -1,0 +1,490 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import type { FrameParams, PreparedGraph, SolvedFrame } from '../types';
+
+export interface AssemblySelectionCallbacks {
+  onSelectConnector: (connectorIdx: number) => void;
+  onSelectEdge: (edgeIdx: number) => void;
+}
+
+const COLOR_STRUT_OK = 0x3b6c9c;
+const COLOR_STRUT_WARN = 0xc9831e;
+const COLOR_STRUT_ERR = 0xc63232;
+const COLOR_STRUT_SELECTED = 0xd4551f;
+
+const COLOR_HUB_OK = 0x343a44;
+const COLOR_HUB_WARN = 0xb57214;
+const COLOR_HUB_ERR = 0xc22e2e;
+const COLOR_HUB_SELECTED = 0xd4551f;
+
+/** Convert Rust Z-up mm coords to Three.js Y-up scene coords */
+function toScene(v: [number, number, number]): THREE.Vector3 {
+  return new THREE.Vector3(v[0], v[2], -v[1]);
+}
+
+export class AssemblyViewport {
+  private container: HTMLElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private resizeObserver: ResizeObserver;
+  private animId = 0;
+
+  private rootGroup = new THREE.Group();
+  private ghostGroup = new THREE.Group();
+  private labelGroup = new THREE.Group();
+  private gridHelper: THREE.GridHelper | null = null;
+
+  private strutMeshes: THREE.Mesh[] = [];
+  private connectorGroups: THREE.Group[] = [];
+  private labelSprites: THREE.Sprite[] = [];
+  private pickables: THREE.Object3D[] = [];
+
+  private raycaster = new THREE.Raycaster();
+  private pointer = new THREE.Vector2();
+  private pointerDownPos = { x: 0, y: 0 };
+
+  private callbacks: AssemblySelectionCallbacks;
+  private currentFrame: SolvedFrame | null = null;
+  private selectedConnectorIdx = 0;
+  private selectedEdgeIdx: number | null = null;
+
+  private showGhostMesh = true;
+  private showLabels = true;
+  private showXray = false;
+
+  constructor(container: HTMLElement, callbacks: AssemblySelectionCallbacks) {
+    this.container = container;
+    this.callbacks = callbacks;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xf1efe9);
+
+    const w = Math.max(container.clientWidth, 1);
+    const h = Math.max(container.clientHeight, 1);
+    this.camera = new THREE.PerspectiveCamera(42, w / h, 1, 50000);
+    this.camera.position.set(1600, 1100, 1600);
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(w, h);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    container.appendChild(this.renderer.domElement);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.maxDistance = 25000;
+
+    // Clean industrial architectural studio lighting
+    const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d3c8, 1.05);
+    this.scene.add(hemi);
+
+    const key = new THREE.DirectionalLight(0xfffdf8, 1.15);
+    key.position.set(1400, 2200, 1200);
+    this.scene.add(key);
+
+    const rim = new THREE.DirectionalLight(0xdce8f8, 0.55);
+    rim.position.set(-1400, 900, -1300);
+    this.scene.add(rim);
+
+    this.scene.add(this.ghostGroup);
+    this.scene.add(this.rootGroup);
+    this.scene.add(this.labelGroup);
+
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
+    this.renderer.domElement.addEventListener('pointerup', this.onPointerUp);
+
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver.observe(container);
+
+    this.animate();
+  }
+
+  private resize(): void {
+    const w = Math.max(this.container.clientWidth, 1);
+    const h = Math.max(this.container.clientHeight, 1);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  }
+
+  private animate = (): void => {
+    this.animId = requestAnimationFrame(this.animate);
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+  };
+
+  private onPointerDown = (e: PointerEvent): void => {
+    this.pointerDownPos = { x: e.clientX, y: e.clientY };
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    const dx = e.clientX - this.pointerDownPos.x;
+    const dy = e.clientY - this.pointerDownPos.y;
+    if (dx * dx + dy * dy > 25) return; // Ignore orbit drag
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObjects(this.pickables, false);
+    if (hits.length === 0) return;
+
+    const hitData = hits[0].object.userData;
+    if (hitData.kind === 'connector') {
+      this.setSelection(hitData.index as number, null);
+      this.callbacks.onSelectConnector(hitData.index as number);
+    } else if (hitData.kind === 'edge') {
+      this.setSelection(this.selectedConnectorIdx, hitData.index as number);
+      this.callbacks.onSelectEdge(hitData.index as number);
+    }
+  };
+
+  setDisplayOptions(opts: { ghost?: boolean; labels?: boolean; xray?: boolean }): void {
+    if (opts.ghost !== undefined) {
+      this.showGhostMesh = opts.ghost;
+      this.ghostGroup.visible = this.showGhostMesh;
+    }
+    if (opts.labels !== undefined) {
+      this.showLabels = opts.labels;
+      this.labelGroup.visible = this.showLabels;
+    }
+    if (opts.xray !== undefined) {
+      this.showXray = opts.xray;
+      this.applyHighlightColors();
+    }
+  }
+
+  updateFrame(
+    graph: PreparedGraph,
+    frame: SolvedFrame,
+    params: FrameParams,
+    refitCamera: boolean,
+  ): void {
+    this.currentFrame = frame;
+    this.clearSceneGroups();
+
+    const pipeR = params.pipe_od_mm * 0.5;
+    const sleeveR = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + params.wall_thickness_mm;
+
+    // 1. Scale grid helper cleanly to physical model size
+    const maxDim = Math.max(...frame.summary.physical_size_mm, 500);
+    const gridSpan = Math.ceil((maxDim * 1.9) / 200) * 200;
+    const divisions = Math.min(40, Math.max(10, Math.round(gridSpan / 100)));
+    this.gridHelper = new THREE.GridHelper(gridSpan, divisions, 0xcac6bc, 0xe0ddd5);
+    this.gridHelper.position.y = -0.5;
+    this.scene.add(this.gridHelper);
+
+    // 2. Build translucent ghost surface of original scaled mesh
+    if (graph.triangles.length > 0 && graph.vertices.length > 0) {
+      let bminX = Infinity, bminY = Infinity, bminZ = Infinity;
+      let bmaxX = -Infinity, bmaxY = -Infinity, bmaxZ = -Infinity;
+      for (const v of graph.vertices) {
+        if (v[0] < bminX) bminX = v[0];
+        if (v[1] < bminY) bminY = v[1];
+        if (v[2] < bminZ) bminZ = v[2];
+        if (v[0] > bmaxX) bmaxX = v[0];
+        if (v[1] > bmaxY) bmaxY = v[1];
+        if (v[2] > bmaxZ) bmaxZ = v[2];
+      }
+      const rawMax = Math.max(bmaxX - bminX, bmaxY - bminY, bmaxZ - bminZ, 1e-5);
+      const scale = Math.max(params.target_size_mm, 20) / rawMax;
+      const cx = (bminX + bmaxX) * 0.5;
+      const cy = (bminY + bmaxY) * 0.5;
+
+      const posArr = new Float32Array(graph.triangles.length * 9);
+      for (let i = 0; i < graph.triangles.length; i++) {
+        const tri = graph.triangles[i];
+        for (let k = 0; k < 3; k++) {
+          const rv = graph.vertices[tri[k]];
+          const sx = (rv[0] - cx) * scale;
+          const sy = (rv[1] - cy) * scale;
+          const sz = (rv[2] - bminZ) * scale;
+          const pt = toScene([sx, sy, sz]);
+          posArr[i * 9 + k * 3] = pt.x;
+          posArr[i * 9 + k * 3 + 1] = pt.y;
+          posArr[i * 9 + k * 3 + 2] = pt.z;
+        }
+      }
+      const ghostGeo = new THREE.BufferGeometry();
+      ghostGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      ghostGeo.computeVertexNormals();
+      const ghostMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.9,
+        metalness: 0.0,
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      this.ghostGroup.add(new THREE.Mesh(ghostGeo, ghostMat));
+      this.ghostGroup.visible = this.showGhostMesh;
+    }
+
+    // Shared unit primitives
+    const unitCyl = new THREE.CylinderGeometry(1, 1, 1, 16, 1, false);
+    const unitSphere = new THREE.SphereGeometry(1, 16, 12);
+    const upVec = new THREE.Vector3(0, 1, 0);
+
+    // 3. Render compensated cut tubes (struts)
+    for (const edge of frame.edges) {
+      const cA = frame.connectors[edge.from_connector_idx];
+      const cB = frame.connectors[edge.to_connector_idx];
+      const pA = toScene(cA.position);
+      const pB = toScene(cB.position);
+      const dir = new THREE.Vector3().subVectors(pB, pA);
+      const totalLen = dir.length();
+      if (totalLen < 1e-4) continue;
+      const unitDir = dir.clone().divideScalar(totalLen);
+
+      const startPt = pA.clone().addScaledVector(unitDir, edge.from_offset_mm);
+      const endPt = pB.clone().addScaledVector(unitDir, -edge.to_offset_mm);
+      const cutLen = Math.max(edge.cut_length_mm, 4.0);
+      const midPt =
+        edge.cut_length_mm > 2.0
+          ? new THREE.Vector3().addVectors(startPt, endPt).multiplyScalar(0.5)
+          : new THREE.Vector3().addVectors(pA, pB).multiplyScalar(0.5);
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: COLOR_STRUT_OK,
+        roughness: 0.42,
+        metalness: 0.12,
+      });
+      const mesh = new THREE.Mesh(unitCyl, mat);
+      mesh.position.copy(midPt);
+      mesh.quaternion.setFromUnitVectors(upVec, unitDir);
+      mesh.scale.set(pipeR, Math.max(cutLen, 6), pipeR);
+      mesh.userData = { kind: 'edge', index: edge.index };
+
+      this.rootGroup.add(mesh);
+      this.strutMeshes.push(mesh);
+      this.pickables.push(mesh);
+    }
+
+    // 4. Render female-socket vertex connectors + crisp ID badges
+    const badgeScale = Math.max(maxDim * 0.045, sleeveR * 3.2);
+    for (const conn of frame.connectors) {
+      const grp = new THREE.Group();
+      const pos = toScene(conn.position);
+      grp.position.copy(pos);
+
+      const hubMat = new THREE.MeshStandardMaterial({
+        color: COLOR_HUB_OK,
+        roughness: 0.52,
+        metalness: 0.08,
+      });
+
+      const core = new THREE.Mesh(unitSphere, hubMat);
+      core.scale.setScalar(sleeveR * 1.12);
+      core.userData = { kind: 'connector', index: conn.index };
+      grp.add(core);
+      this.pickables.push(core);
+
+      for (const br of conn.branches) {
+        const bDir = toScene(br.dir).normalize();
+        const sleeve = new THREE.Mesh(unitCyl, hubMat);
+        sleeve.position.copy(bDir).multiplyScalar(br.sleeve_tip_mm * 0.5);
+        sleeve.quaternion.setFromUnitVectors(upVec, bDir);
+        sleeve.scale.set(sleeveR, br.sleeve_tip_mm, sleeveR);
+        sleeve.userData = { kind: 'connector', index: conn.index };
+        grp.add(sleeve);
+        this.pickables.push(sleeve);
+      }
+
+      grp.userData = { kind: 'connector', index: conn.index, material: hubMat };
+      this.rootGroup.add(grp);
+      this.connectorGroups.push(grp);
+
+      // Floating ID sprite
+      const sprite = this.createBadgeSprite(conn.id, false);
+      const outDir = toScene(conn.outward_normal).normalize();
+      sprite.position.copy(pos).addScaledVector(outDir, sleeveR * 2.4 + badgeScale * 0.35);
+      sprite.scale.set(badgeScale, badgeScale * 0.54, 1);
+      sprite.userData = { kind: 'connector', index: conn.index, id: conn.id };
+      this.labelGroup.add(sprite);
+      this.labelSprites.push(sprite);
+    }
+
+    this.labelGroup.visible = this.showLabels;
+    this.selectedConnectorIdx = Math.min(this.selectedConnectorIdx, Math.max(0, frame.connectors.length - 1));
+    this.applyHighlightColors();
+
+    if (refitCamera) {
+      this.fitCamera();
+    }
+  }
+
+  setSelection(connectorIdx: number, edgeIdx: number | null): void {
+    this.selectedConnectorIdx = connectorIdx;
+    this.selectedEdgeIdx = edgeIdx;
+    this.applyHighlightColors();
+  }
+
+  fitCamera(): void {
+    const box = new THREE.Box3().setFromObject(this.rootGroup);
+    if (box.isEmpty()) return;
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const radius = Math.max(size.length() * 0.5, 100);
+
+    const fovRad = (this.camera.fov * Math.PI) / 180;
+    const dist = (radius / Math.sin(fovRad * 0.5)) * 1.12;
+    this.controls.target.copy(center);
+    this.camera.position.set(
+      center.x + dist * 0.68,
+      center.y + dist * 0.44,
+      center.z + dist * 0.68,
+    );
+    this.camera.near = Math.max(0.5, dist * 0.002);
+    this.camera.far = dist * 20;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  private applyHighlightColors(): void {
+    if (!this.currentFrame) return;
+
+    const selectedEdge =
+      this.selectedEdgeIdx !== null ? this.currentFrame.edges[this.selectedEdgeIdx] : null;
+
+    this.strutMeshes.forEach((mesh, idx) => {
+      const edge = this.currentFrame!.edges[idx];
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      if (this.selectedEdgeIdx === idx) {
+        mat.color.setHex(COLOR_STRUT_SELECTED);
+      } else if (edge.status === 'error') {
+        mat.color.setHex(COLOR_STRUT_ERR);
+      } else if (edge.status === 'warn') {
+        mat.color.setHex(COLOR_STRUT_WARN);
+      } else {
+        mat.color.setHex(COLOR_STRUT_OK);
+      }
+      mat.opacity = 1.0;
+      mat.transparent = false;
+    });
+
+    this.connectorGroups.forEach((grp, idx) => {
+      const conn = this.currentFrame!.connectors[idx];
+      const mat = grp.userData.material as THREE.MeshStandardMaterial;
+      const isSelected =
+        idx === this.selectedConnectorIdx ||
+        (selectedEdge !== null &&
+          (selectedEdge.from_connector_idx === idx || selectedEdge.to_connector_idx === idx));
+
+      if (isSelected) {
+        mat.color.setHex(COLOR_HUB_SELECTED);
+      } else if (conn.status === 'error') {
+        mat.color.setHex(COLOR_HUB_ERR);
+      } else if (conn.status === 'warn') {
+        mat.color.setHex(COLOR_HUB_WARN);
+      } else {
+        mat.color.setHex(COLOR_HUB_OK);
+      }
+
+      mat.transparent = this.showXray;
+      mat.opacity = this.showXray ? 0.45 : 1.0;
+      mat.depthWrite = !this.showXray;
+
+      // Update badge sprite style for active selection
+      const sprite = this.labelSprites[idx];
+      if (sprite) {
+        const wasActive = Boolean(sprite.userData.active);
+        if (wasActive !== isSelected) {
+          sprite.userData.active = isSelected;
+          const oldMat = sprite.material as THREE.SpriteMaterial;
+          oldMat.map?.dispose();
+          oldMat.map = this.makeBadgeTexture(conn.id, isSelected);
+          oldMat.needsUpdate = true;
+        }
+      }
+    });
+  }
+
+  private createBadgeSprite(text: string, active: boolean): THREE.Sprite {
+    const mat = new THREE.SpriteMaterial({
+      map: this.makeBadgeTexture(text, active),
+      transparent: true,
+      depthTest: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.renderOrder = 20;
+    return sprite;
+  }
+
+  private makeBadgeTexture(text: string, active: boolean): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 86;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = active ? '#d4551f' : 'rgba(25, 27, 31, 0.86)';
+    ctx.beginPath();
+    ctx.roundRect(10, 10, 140, 66, 16);
+    ctx.fill();
+
+    ctx.strokeStyle = active ? '#ffffff' : 'rgba(255, 255, 255, 0.45)';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '600 36px "IBM Plex Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 80, 44);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private clearSceneGroups(): void {
+    const disposeGroup = (group: THREE.Group) => {
+      while (group.children.length > 0) {
+        const obj = group.children.pop()!;
+        obj.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.geometry.dispose();
+            if (Array.isArray(child.material)) {
+              child.material.forEach((m) => m.dispose());
+            } else {
+              child.material.dispose();
+            }
+          } else if (child instanceof THREE.Sprite) {
+            child.material.map?.dispose();
+            child.material.dispose();
+          }
+        });
+      }
+    };
+
+    disposeGroup(this.rootGroup);
+    disposeGroup(this.ghostGroup);
+    disposeGroup(this.labelGroup);
+
+    if (this.gridHelper) {
+      this.scene.remove(this.gridHelper);
+      this.gridHelper.dispose();
+      this.gridHelper = null;
+    }
+
+    this.strutMeshes = [];
+    this.connectorGroups = [];
+    this.labelSprites = [];
+    this.pickables = [];
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.animId);
+    this.resizeObserver.disconnect();
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
+    this.renderer.domElement.removeEventListener('pointerup', this.onPointerUp);
+    this.clearSceneGroups();
+    this.renderer.dispose();
+  }
+}

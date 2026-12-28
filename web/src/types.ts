@@ -1,0 +1,140 @@
+export interface MeshPrepParams {
+  coplanar_angle_deg: number;
+  target_triangles: number;
+  min_edge_ratio: number;
+}
+
+export interface MeshStats {
+  raw_vertices: number;
+  raw_triangles: number;
+  welded_vertices: number;
+  cleaned_triangles: number;
+  active_vertices: number;
+  active_edges: number;
+  dropped_coplanar_edges: number;
+  connected_components: number;
+  maxwell_rigid: boolean;
+  bbox_min: [number, number, number];
+  bbox_max: [number, number, number];
+  bbox_size: [number, number, number];
+}
+
+export interface PreparedGraph {
+  vertices: [number, number, number][];
+  normals: [number, number, number][];
+  edges: [number, number][];
+  triangles: [number, number, number][];
+  stats: MeshStats;
+}
+
+export interface FrameParams {
+  target_size_mm: number;
+  pipe_od_mm: number;
+  fit_clearance_mm: number;
+  wall_thickness_mm: number;
+  engagement_depth_mm: number;
+  fillet_radius_mm: number;
+  extra_clearance_mm: number;
+  fastener_hole_mm: number;
+  enable_labels: boolean;
+  enable_branch1_ring: boolean;
+  enable_flat_base: boolean;
+  printer_bed_mm: number;
+  cut_group_tolerance_mm: number;
+  stock_length_mm: number;
+  saw_kerf_mm: number;
+  voxel_size_mm: number;
+}
+
+export interface BranchSpec {
+  branch_index: number;
+  edge_index: number;
+  target_connector_id: string;
+  target_branch_index: number;
+  dir: [number, number, number];
+  label_dir: [number, number, number];
+  stop_offset_mm: number;
+  sleeve_tip_mm: number;
+  min_sibling_angle_deg: number;
+  label_text: string;
+}
+
+export interface ConnectorSpec {
+  index: number;
+  id: string;
+  position: [number, number, number];
+  outward_normal: [number, number, number];
+  branches: BranchSpec[];
+  min_angle_deg: number;
+  max_radius_mm: number;
+  approx_span_mm: number;
+  status: 'ok' | 'warn' | 'error';
+}
+
+export interface SolvedEdge {
+  index: number;
+  id: string;
+  from_connector_idx: number;
+  from_connector_id: string;
+  from_branch: number;
+  to_connector_idx: number;
+  to_connector_id: string;
+  to_branch: number;
+  raw_length_mm: number;
+  cut_length_mm: number;
+  sleeve_gap_mm: number;
+  from_offset_mm: number;
+  to_offset_mm: number;
+  cut_group: string;
+  status: 'ok' | 'warn' | 'error';
+  status_note: string;
+}
+
+export interface CutGroup {
+  group_id: string;
+  nominal_length_mm: number;
+  min_length_mm: number;
+  max_length_mm: number;
+  count: number;
+  edge_ids: string[];
+}
+
+export interface StockPipePlan {
+  pipe_index: number;
+  cuts_mm: number[];
+  edge_ids: string[];
+  used_mm: number;
+  waste_mm: number;
+}
+
+export interface Diagnostic {
+  severity: 'error' | 'warn' | 'info';
+  code: string;
+  message: string;
+  connector_indices: number[];
+  edge_indices: number[];
+}
+
+export interface FrameSummary {
+  connector_count: number;
+  edge_count: number;
+  total_cut_length_mm: number;
+  stock_pipes_needed: number;
+  total_waste_mm: number;
+  min_cut_length_mm: number;
+  max_cut_length_mm: number;
+  min_branch_angle_deg: number;
+  error_count: number;
+  warning_count: number;
+  physical_size_mm: [number, number, number];
+  maxwell_rigid: boolean;
+}
+
+export interface SolvedFrame {
+  connectors: ConnectorSpec[];
+  edges: SolvedEdge[];
+  cut_groups: CutGroup[];
+  stock_plan: StockPipePlan[];
+  diagnostics: Diagnostic[];
+  summary: FrameSummary;
+}

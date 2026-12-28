@@ -1,0 +1,1062 @@
+import './styles.css';
+import {
+  DEFAULT_FRAME_PARAMS,
+  DEFAULT_PREP_PARAMS,
+  SAMPLE_MODELS,
+  TUBE_PRESETS,
+} from './presets';
+import type { FrameParams, MeshPrepParams, PreparedGraph, SolvedFrame } from './types';
+import { WasmWorkerPool } from './workers/workerPool';
+import { AssemblyViewport } from './viewport/AssemblyViewport';
+import { ConnectorViewport } from './viewport/ConnectorViewport';
+import {
+  buildCutListCsv,
+  downloadProjectZip,
+  downloadStl,
+  openPrintableGuide,
+  triggerDownload,
+} from './export/exporters';
+
+class StrutHubApp {
+  private pool!: WasmWorkerPool;
+  private assemblyView!: AssemblyViewport;
+  private connectorView!: ConnectorViewport;
+
+  private rawFileBytes: Uint8Array | null = null;
+  private currentModelName = 'geodesic_dome.stl';
+  private prepParams: MeshPrepParams = { ...DEFAULT_PREP_PARAMS };
+  private frameParams: FrameParams = { ...DEFAULT_FRAME_PARAMS };
+
+  private graph: PreparedGraph | null = null;
+  private frame: SolvedFrame | null = null;
+  private selectedConnectorIdx = 0;
+
+  private stlCache = new Map<string, Uint8Array>();
+  private currentInspectorStl: Uint8Array | null = null;
+  private currentInspectorFilename = 'C1.stl';
+  private showingFitGauge = false;
+  private inspectorGenToken = 0;
+  private solveTimer: number | null = null;
+  private prepTimer: number | null = null;
+
+  constructor() {
+    this.renderShell();
+    this.pool = new WasmWorkerPool({
+      onBackendChange: (backend) => this.updateEngineBadge(backend),
+    });
+    this.updateEngineBadge(this.pool.getBackend());
+    this.mountViewports();
+    this.bindEvents();
+    void this.loadSample('geodesic_dome');
+  }
+
+  private updateEngineBadge(backend: string): void {
+    const tag = document.getElementById('engine-tag');
+    if (!tag) return;
+    if (backend === 'js-csp') {
+      tag.textContent = 'Rust JS (CSP)';
+      tag.title = 'Host preview CSP disables WebAssembly; automatically running wasm2js pure-JS Rust core.';
+    } else if (backend === 'wasm-main') {
+      tag.textContent = 'Rust WASM';
+    } else {
+      tag.textContent = 'Rust WASM';
+    }
+  }
+
+  private renderShell(): void {
+    const app = document.getElementById('app')!;
+    const sampleOptions = SAMPLE_MODELS.map(
+      (s) => `<option value="${s.id}">${s.label}</option>`,
+    ).join('');
+    const presetOptions =
+      TUBE_PRESETS.map((p) => `<option value="${p.id}">${p.name}</option>`).join('') +
+      `<option value="custom">Custom Outer Diameter...</option>`;
+
+    app.innerHTML = `
+      <header class="topbar">
+        <div class="brand-group">
+          <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"/>
+                <line x1="12" y1="9" x2="12" y2="3"/>
+                <line x1="14.6" y1="13.5" x2="20" y2="16.5"/>
+                <line x1="9.4" y1="13.5" x2="4" y2="16.5"/>
+              </svg>
+            </div>
+            <h1 class="brand-title">StrutHub <span class="engine-tag" id="engine-tag">Rust WASM</span></h1>
+          </div>
+          <div class="divider-v"></div>
+          <div class="file-controls">
+            <input type="file" id="file-input" accept=".stl,.obj" hidden />
+            <button id="btn-upload" class="btn">Upload STL / OBJ</button>
+            <select id="sample-select" class="select-compact" aria-label="Sample 3D Models">
+              ${sampleOptions}
+            </select>
+          </div>
+        </div>
+
+        <div class="metrics-strip" id="metrics-strip">
+          <div class="metric-item"><span class="lbl">Hubs</span><span class="val" id="m-hubs">—</span></div>
+          <div class="metric-item"><span class="lbl">Struts</span><span class="val" id="m-struts">—</span></div>
+          <div class="metric-item"><span class="lbl">Total Pipe</span><span class="val" id="m-length">—</span></div>
+          <div class="metric-item"><span class="lbl">Stock</span><span class="val" id="m-stock">—</span></div>
+          <span class="pill pill-ok" id="m-status">Ready</span>
+        </div>
+
+        <div class="header-actions">
+          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-socket tolerance test strip">Fit-Test Strip</button>
+          <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock diagram">Print Guide</button>
+          <button id="btn-export-csv" class="btn">CSV</button>
+          <button id="btn-export-zip" class="btn btn-primary">Export All STLs (.zip)</button>
+        </div>
+      </header>
+
+      <main class="workbench">
+        <aside class="sidebar-left">
+          <section class="panel-section">
+            <div class="section-header">
+              <h2 class="section-title">1. Mesh Prep &amp; Simplification</h2>
+              <span class="section-meta" id="mesh-raw-meta">—</span>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="in-coplanar">Coplanar Edge Merge</label>
+                <span class="field-val" id="val-coplanar">0.5°</span>
+              </div>
+              <input id="in-coplanar" type="range" min="0" max="20" step="0.5" value="0.5" />
+              <div class="hint-text">0° keeps all triangle diagonals for rigidity; &gt;1° drops flat-face diagonals.</div>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="in-decimate">QEM Simplification (Max Faces)</label>
+                <span class="field-val" id="val-decimate">Full</span>
+              </div>
+              <input id="in-decimate" type="range" min="0" max="100" step="1" value="100" />
+              <div class="hint-text">Slide left to decimate dense STL uploads into buildable frames.</div>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="in-short-edge">Short-Edge Collapse</label>
+                <span class="field-val" id="val-short-edge">Off</span>
+              </div>
+              <input id="in-short-edge" type="range" min="0" max="10" step="0.5" value="0" />
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header">
+              <h2 class="section-title">2. Scale &amp; Female Sockets</h2>
+              <span class="section-meta" id="phys-dim-meta">—</span>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="in-target-size">Finished Model Size (Max Axis)</label>
+                <span class="field-val" id="val-target-size">2200 mm</span>
+              </div>
+              <input id="in-target-size" type="range" min="250" max="4500" step="25" value="2200" />
+            </div>
+
+            <div class="field">
+              <label for="in-preset" style="display:block;margin-bottom:4px;">Tube / Dowel Preset</label>
+              <select id="in-preset" class="input-select">${presetOptions}</select>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <label for="in-od">Tube OD (mm)</label>
+                <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
+              </div>
+              <div>
+                <label for="in-clear">Fit Clearance (mm)</label>
+                <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <label for="in-wall">Socket Wall (mm)</label>
+                <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
+              </div>
+              <div>
+                <label for="in-engage">Socket Depth (mm)</label>
+                <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <label for="in-fillet">Hub Fillet (mm)</label>
+                <input id="in-fillet" class="input-num" type="number" step="0.5" min="1" max="20" value="6.5" />
+              </div>
+              <div>
+                <label for="in-fastener">Bolt Hole (mm)</label>
+                <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
+              </div>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="in-labels" type="checkbox" checked />
+              <span>Debossed Labels (<code>C#-1</code> on branch 1, <code>2, 3…</code>)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="in-b1ring" type="checkbox" checked />
+              <span>Branch-1 Tactile Orientation Ring</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="in-flatbase" type="checkbox" checked />
+              <span>Auto-Orient + Flat Print-Bed Pad</span>
+            </label>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header">
+              <h2 class="section-title">3. Stock Pipe &amp; Bed</h2>
+            </div>
+            <div class="field field-grid">
+              <div>
+                <label for="in-stock">Raw Pipe (mm)</label>
+                <input id="in-stock" class="input-num" type="number" step="50" min="300" max="12000" value="3048" />
+              </div>
+              <div>
+                <label for="in-kerf">Saw Kerf (mm)</label>
+                <input id="in-kerf" class="input-num" type="number" step="0.5" min="0" max="10" value="3.0" />
+              </div>
+            </div>
+            <div class="field field-grid">
+              <div>
+                <label for="in-bed">Printer Bed (mm)</label>
+                <input id="in-bed" class="input-num" type="number" step="10" min="120" max="600" value="220" />
+              </div>
+              <div>
+                <label for="in-grouptol">Group Tol (mm)</label>
+                <input id="in-grouptol" class="input-num" type="number" step="0.1" min="0.1" max="5" value="0.5" />
+              </div>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header">
+              <h2 class="section-title">4. Feasibility Diagnostics</h2>
+              <span class="section-meta" id="diag-count">0 issues</span>
+            </div>
+            <div class="diag-list" id="diag-list">
+              <div class="hint-text">Analyzing structure...</div>
+            </div>
+          </section>
+        </aside>
+
+        <section class="viewport-stage">
+          <div class="viewport-canvas" id="assembly-canvas"></div>
+
+          <div class="viewport-overlay-top">
+            <div class="viewport-toolbar">
+              <button class="toggle-chip active" id="tog-ghost">Ghost Surface</button>
+              <button class="toggle-chip active" id="tog-labels">Connector IDs</button>
+              <button class="toggle-chip" id="tog-xray">X-Ray Sockets</button>
+              <button class="toggle-chip" id="btn-fit-cam">Reset View</button>
+            </div>
+            <div class="viewport-toolbar" style="padding: 4px 10px; font-family: var(--font-mono); font-size: 11px;" id="model-filename-pill">
+              geodesic_dome.stl
+            </div>
+          </div>
+
+          <div class="viewport-overlay-bottom">
+            <div class="viewport-hint">
+              Click any <strong>hub</strong> to inspect its real 3D-printable STL &amp; engraved labels, or click any <strong>strut</strong> to highlight its cut length.
+            </div>
+          </div>
+        </section>
+
+        <aside class="sidebar-right">
+          <div class="tab-bar" role="tablist">
+            <button class="tab-btn active" data-tab="inspector" id="tab-btn-inspector">Connector 3D</button>
+            <button class="tab-btn" data-tab="cutlist" id="tab-btn-cutlist">Cut List</button>
+            <button class="tab-btn" data-tab="stock" id="tab-btn-stock">Stock Plan</button>
+          </div>
+
+          <div class="tab-pane active" id="pane-inspector">
+            <div class="inspector-viewer-wrap" id="inspector-viewer-wrap">
+              <div class="inspector-canvas" id="connector-canvas"></div>
+              <div class="inspector-overlay-top">
+                <span class="inspector-badge" id="inspector-stl-badge">C1 · Generating...</span>
+                <div style="display:flex;gap:5px;">
+                  <button class="btn btn-sm" id="btn-toggle-wire">Wire</button>
+                  <button class="btn btn-sm" id="btn-expand-inspector">Expand</button>
+                </div>
+              </div>
+              <div class="inspector-loading" id="inspector-loading">
+                <div class="spinner"></div>
+                <span>Meshing Rust SDF solid…</span>
+              </div>
+            </div>
+
+            <div class="connector-selector-bar">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn btn-sm" id="btn-prev-conn" aria-label="Previous connector">◀</button>
+                <select id="connector-select" class="select-compact" style="height:27px;font-family:var(--font-mono);font-weight:600;"></select>
+                <button class="btn btn-sm" id="btn-next-conn" aria-label="Next connector">▶</button>
+              </div>
+              <button class="btn btn-sm btn-primary" id="btn-download-single-stl">Download STL</button>
+            </div>
+
+            <div class="connector-stats-grid" id="connector-stats">
+              <div class="stat-box"><div class="k">Branches</div><div class="v" id="cs-deg">—</div></div>
+              <div class="stat-box"><div class="k">Min Angle</div><div class="v" id="cs-ang">—</div></div>
+              <div class="stat-box"><div class="k">Print Box</div><div class="v" id="cs-box">—</div></div>
+            </div>
+
+            <div class="table-wrap">
+              <div class="section-header" style="margin-bottom:6px;">
+                <h3 class="section-title">Branch Engravings &amp; Connections</h3>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Engraved</th>
+                    <th>Connects To</th>
+                    <th>Stop</th>
+                    <th>Cut Len</th>
+                  </tr>
+                </thead>
+                <tbody id="branch-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-pane" id="pane-cutlist">
+            <div class="table-wrap">
+              <div class="section-header" style="margin-bottom:6px;">
+                <h3 class="section-title">Grouped Cut Summary</h3>
+                <span class="section-meta" id="groups-meta">—</span>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Grp</th>
+                    <th>Cut Length</th>
+                    <th>Qty</th>
+                    <th>Struts</th>
+                  </tr>
+                </thead>
+                <tbody id="groups-tbody"></tbody>
+              </table>
+
+              <div class="section-header" style="margin:16px 0 6px;">
+                <h3 class="section-title">Individual Strut Wiring</h3>
+                <span class="section-meta">Click row to locate</span>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Cut (mm)</th>
+                    <th>From &harr; To</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="edges-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-pane" id="pane-stock">
+            <div class="table-wrap" style="padding-bottom:0;">
+              <div class="section-header" style="margin-bottom:4px;">
+                <h3 class="section-title">1D Stock Pipe Cutting Plan</h3>
+                <span class="section-meta" id="stock-meta">—</span>
+              </div>
+              <div class="hint-text" style="margin-bottom:8px;">
+                First-Fit Decreasing layout accounting for saw kerf. Click any segment to locate that strut on the 3D frame.
+              </div>
+            </div>
+            <div class="stock-list" id="stock-list"></div>
+          </div>
+        </aside>
+      </main>
+
+      <div class="drop-overlay" id="drop-overlay">
+        <div class="drop-card">
+          <h2>Drop 3D Model (.STL or .OBJ)</h2>
+          <div style="color:var(--ink-secondary);">Processed 100% locally in your browser with Rust WebAssembly</div>
+        </div>
+      </div>
+
+      <div class="modal-backdrop" id="export-modal">
+        <div class="modal-box">
+          <h3 style="margin:0;font-size:15px;" id="export-modal-title">Generating All Connector STLs…</h3>
+          <div class="hint-text" id="export-modal-sub">Running smoothly filleted Rust SDF mesher across Web Workers</div>
+          <div class="progress-track"><div class="progress-fill" id="export-progress-fill"></div></div>
+          <div class="mono" style="font-size:11.5px;color:var(--ink-secondary);" id="export-progress-txt">0 / 0</div>
+        </div>
+      </div>
+    `;
+  }
+
+  private mountViewports(): void {
+    const assemblyContainer = document.getElementById('assembly-canvas')!;
+    this.assemblyView = new AssemblyViewport(assemblyContainer, {
+      onSelectConnector: (idx) => this.selectConnector(idx),
+      onSelectEdge: (idx) => this.selectEdge(idx),
+    });
+
+    const connectorContainer = document.getElementById('connector-canvas')!;
+    this.connectorView = new ConnectorViewport(connectorContainer);
+  }
+
+  private bindEvents(): void {
+    // Upload & Sample selector
+    const fileInput = document.getElementById('file-input') as HTMLInputElement;
+    document.getElementById('btn-upload')!.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const f = fileInput.files?.[0];
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      this.rawFileBytes = new Uint8Array(buf);
+      this.currentModelName = f.name;
+      this.prepParams.target_triangles = 0;
+      (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
+      document.getElementById('val-decimate')!.textContent = 'Full';
+      await this.runPrepAndSolve(true);
+      fileInput.value = '';
+    });
+
+    const sampleSel = document.getElementById('sample-select') as HTMLSelectElement;
+    sampleSel.addEventListener('change', () => {
+      void this.loadSample(sampleSel.value);
+    });
+
+    // Global drag & drop
+    const dropOverlay = document.getElementById('drop-overlay')!;
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      dragDepth++;
+      dropOverlay.classList.add('visible');
+    });
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.classList.remove('visible');
+    });
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.classList.remove('visible');
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      const buf = await f.arrayBuffer();
+      this.rawFileBytes = new Uint8Array(buf);
+      this.currentModelName = f.name;
+      this.prepParams.target_triangles = 0;
+      (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
+      document.getElementById('val-decimate')!.textContent = 'Full';
+      await this.runPrepAndSolve(true);
+    });
+
+    // Mesh Prep sliders
+    const inCoplanar = document.getElementById('in-coplanar') as HTMLInputElement;
+    inCoplanar.addEventListener('input', () => {
+      this.prepParams.coplanar_angle_deg = parseFloat(inCoplanar.value);
+      document.getElementById('val-coplanar')!.textContent = `${this.prepParams.coplanar_angle_deg.toFixed(1)}°`;
+      this.schedulePrep();
+    });
+
+    const inDecimate = document.getElementById('in-decimate') as HTMLInputElement;
+    inDecimate.addEventListener('input', () => {
+      const pct = parseInt(inDecimate.value, 10);
+      const rawTris = this.graph?.stats.raw_triangles ?? 0;
+      if (pct >= 100 || rawTris <= 8) {
+        this.prepParams.target_triangles = 0;
+        document.getElementById('val-decimate')!.textContent = 'Full';
+      } else {
+        const target = Math.max(6, Math.round((rawTris * pct) / 100));
+        this.prepParams.target_triangles = target;
+        document.getElementById('val-decimate')!.textContent = `~${target} tris`;
+      }
+      this.schedulePrep();
+    });
+
+    const inShort = document.getElementById('in-short-edge') as HTMLInputElement;
+    inShort.addEventListener('input', () => {
+      const pct = parseFloat(inShort.value);
+      this.prepParams.min_edge_ratio = pct / 100;
+      document.getElementById('val-short-edge')!.textContent = pct <= 0 ? 'Off' : `${pct.toFixed(1)}% diag`;
+      this.schedulePrep();
+    });
+
+    // Scale & Tube Preset controls
+    const inTarget = document.getElementById('in-target-size') as HTMLInputElement;
+    inTarget.addEventListener('input', () => {
+      this.frameParams.target_size_mm = parseFloat(inTarget.value);
+      document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
+      this.scheduleSolve();
+    });
+
+    const inPreset = document.getElementById('in-preset') as HTMLSelectElement;
+    inPreset.addEventListener('change', () => {
+      const p = TUBE_PRESETS.find((x) => x.id === inPreset.value);
+      if (!p) return;
+      this.frameParams.pipe_od_mm = p.pipe_od_mm;
+      this.frameParams.wall_thickness_mm = p.wall_thickness_mm;
+      this.frameParams.engagement_depth_mm = p.engagement_depth_mm;
+      this.frameParams.fillet_radius_mm = p.fillet_radius_mm;
+      this.frameParams.stock_length_mm = p.stock_length_mm;
+      this.syncInputsFromParams();
+      this.scheduleSolve();
+    });
+
+    const bindNum = (id: string, key: keyof FrameParams, setCustomPreset = false) => {
+      const el = document.getElementById(id) as HTMLInputElement;
+      el.addEventListener('input', () => {
+        const v = parseFloat(el.value);
+        if (!Number.isFinite(v)) return;
+        (this.frameParams[key] as number) = v;
+        if (setCustomPreset) inPreset.value = 'custom';
+        this.scheduleSolve();
+      });
+    };
+    bindNum('in-od', 'pipe_od_mm', true);
+    bindNum('in-clear', 'fit_clearance_mm');
+    bindNum('in-wall', 'wall_thickness_mm');
+    bindNum('in-engage', 'engagement_depth_mm');
+    bindNum('in-fillet', 'fillet_radius_mm');
+    bindNum('in-fastener', 'fastener_hole_mm');
+    bindNum('in-stock', 'stock_length_mm');
+    bindNum('in-kerf', 'saw_kerf_mm');
+    bindNum('in-bed', 'printer_bed_mm');
+    bindNum('in-grouptol', 'cut_group_tolerance_mm');
+
+    const bindCheck = (id: string, key: keyof FrameParams) => {
+      const el = document.getElementById(id) as HTMLInputElement;
+      el.addEventListener('change', () => {
+        (this.frameParams[key] as boolean) = el.checked;
+        this.stlCache.clear();
+        void this.refreshConnectorPreview();
+      });
+    };
+    bindCheck('in-labels', 'enable_labels');
+    bindCheck('in-b1ring', 'enable_branch1_ring');
+    bindCheck('in-flatbase', 'enable_flat_base');
+
+    // Viewport display toggles
+    const togGhost = document.getElementById('tog-ghost')!;
+    togGhost.addEventListener('click', () => {
+      const active = togGhost.classList.toggle('active');
+      this.assemblyView.setDisplayOptions({ ghost: active });
+    });
+
+    const togLabels = document.getElementById('tog-labels')!;
+    togLabels.addEventListener('click', () => {
+      const active = togLabels.classList.toggle('active');
+      this.assemblyView.setDisplayOptions({ labels: active });
+    });
+
+    const togXray = document.getElementById('tog-xray')!;
+    togXray.addEventListener('click', () => {
+      const active = togXray.classList.toggle('active');
+      this.assemblyView.setDisplayOptions({ xray: active });
+    });
+
+    document.getElementById('btn-fit-cam')!.addEventListener('click', () => {
+      this.assemblyView.fitCamera();
+    });
+
+    // Right panel tabs
+    document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.switchTab(btn.dataset.tab as 'inspector' | 'cutlist' | 'stock');
+      });
+    });
+
+    // Connector selector controls
+    const connSelect = document.getElementById('connector-select') as HTMLSelectElement;
+    connSelect.addEventListener('change', () => {
+      this.selectConnector(parseInt(connSelect.value, 10));
+    });
+    document.getElementById('btn-prev-conn')!.addEventListener('click', () => {
+      if (!this.frame) return;
+      const n = this.frame.connectors.length;
+      this.selectConnector((this.selectedConnectorIdx - 1 + n) % n);
+    });
+    document.getElementById('btn-next-conn')!.addEventListener('click', () => {
+      if (!this.frame) return;
+      const n = this.frame.connectors.length;
+      this.selectConnector((this.selectedConnectorIdx + 1) % n);
+    });
+
+    // Inspector wireframe & expand
+    let wire = false;
+    const btnWire = document.getElementById('btn-toggle-wire')!;
+    btnWire.addEventListener('click', () => {
+      wire = !wire;
+      btnWire.textContent = wire ? 'Solid' : 'Wire';
+      this.connectorView.setWireframe(wire);
+    });
+
+    const btnExpand = document.getElementById('btn-expand-inspector')!;
+    const wrap = document.getElementById('inspector-viewer-wrap')!;
+    btnExpand.addEventListener('click', () => {
+      const isExp = wrap.classList.toggle('expanded');
+      btnExpand.textContent = isExp ? 'Close' : 'Expand';
+    });
+
+    // Exports
+    document.getElementById('btn-download-single-stl')!.addEventListener('click', () => {
+      if (this.currentInspectorStl) {
+        downloadStl(this.currentInspectorStl, this.currentInspectorFilename);
+      }
+    });
+
+    document.getElementById('btn-fit-gauge')!.addEventListener('click', () => {
+      void this.previewFitGauge();
+    });
+
+    document.getElementById('btn-export-csv')!.addEventListener('click', () => {
+      if (!this.frame) return;
+      const csv = buildCutListCsv(this.frame);
+      const base = this.currentModelName.replace(/\.[^.]+$/, '');
+      triggerDownload(new Blob([csv], { type: 'text/csv' }), `${base}_cut_list.csv`);
+    });
+
+    document.getElementById('btn-print-guide')!.addEventListener('click', () => {
+      if (!this.frame) return;
+      openPrintableGuide(this.currentModelName, this.frame, this.frameParams);
+    });
+
+    document.getElementById('btn-export-zip')!.addEventListener('click', () => {
+      void this.exportAllZip();
+    });
+  }
+
+  private syncInputsFromParams(): void {
+    (document.getElementById('in-target-size') as HTMLInputElement).value = String(
+      this.frameParams.target_size_mm,
+    );
+    document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
+    (document.getElementById('in-od') as HTMLInputElement).value = String(this.frameParams.pipe_od_mm);
+    (document.getElementById('in-clear') as HTMLInputElement).value = String(
+      this.frameParams.fit_clearance_mm,
+    );
+    (document.getElementById('in-wall') as HTMLInputElement).value = String(
+      this.frameParams.wall_thickness_mm,
+    );
+    (document.getElementById('in-engage') as HTMLInputElement).value = String(
+      this.frameParams.engagement_depth_mm,
+    );
+    (document.getElementById('in-fillet') as HTMLInputElement).value = String(
+      this.frameParams.fillet_radius_mm,
+    );
+    (document.getElementById('in-stock') as HTMLInputElement).value = String(
+      this.frameParams.stock_length_mm,
+    );
+  }
+
+  private switchTab(tab: 'inspector' | 'cutlist' | 'stock'): void {
+    document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    document.querySelectorAll<HTMLElement>('.tab-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === `pane-${tab}`);
+    });
+  }
+
+  private async loadSample(sampleId: string): Promise<void> {
+    const meta = SAMPLE_MODELS.find((s) => s.id === sampleId);
+    if (meta) {
+      this.frameParams.target_size_mm = meta.targetSizeMm;
+      this.prepParams.coplanar_angle_deg = meta.coplanarDeg;
+      this.prepParams.target_triangles = 0;
+      this.prepParams.min_edge_ratio = 0;
+      (document.getElementById('in-coplanar') as HTMLInputElement).value = String(meta.coplanarDeg);
+      document.getElementById('val-coplanar')!.textContent = `${meta.coplanarDeg.toFixed(1)}°`;
+      (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
+      document.getElementById('val-decimate')!.textContent = 'Full';
+      (document.getElementById('in-short-edge') as HTMLInputElement).value = '0';
+      document.getElementById('val-short-edge')!.textContent = 'Off';
+      this.syncInputsFromParams();
+    }
+
+    try {
+      const bytes = await this.pool.getSampleStl(sampleId);
+      this.rawFileBytes = bytes;
+      this.currentModelName = `${sampleId}.stl`;
+      await this.runPrepAndSolve(true);
+    } catch (err) {
+      this.renderErrorBanner(String(err));
+      console.error('loadSample failed:', err);
+    }
+  }
+
+  private schedulePrep(): void {
+    if (this.prepTimer !== null) clearTimeout(this.prepTimer);
+    this.prepTimer = window.setTimeout(() => void this.runPrepAndSolve(false), 110);
+  }
+
+  private scheduleSolve(): void {
+    if (this.solveTimer !== null) clearTimeout(this.solveTimer);
+    this.solveTimer = window.setTimeout(() => void this.runSolveOnly(false), 90);
+  }
+
+  private async runPrepAndSolve(refitCamera: boolean): Promise<void> {
+    if (!this.rawFileBytes) return;
+    try {
+      this.graph = await this.pool.analyzeMesh(
+        this.rawFileBytes,
+        this.currentModelName,
+        this.prepParams,
+      );
+      document.getElementById('model-filename-pill')!.textContent = this.currentModelName;
+      const st = this.graph.stats;
+      document.getElementById('mesh-raw-meta')!.textContent =
+        `${st.active_vertices}V / ${st.active_edges}E (raw ${st.raw_triangles}T)`;
+
+      // Guardrail: auto-suggest decimation if uploaded mesh is huge (>250 vertices)
+      if (st.active_vertices > 250 && this.prepParams.target_triangles === 0) {
+        this.prepParams.target_triangles = 180;
+        const pct = Math.max(5, Math.min(95, Math.round((180 / Math.max(1, st.raw_triangles)) * 100)));
+        (document.getElementById('in-decimate') as HTMLInputElement).value = String(pct);
+        document.getElementById('val-decimate')!.textContent = `~180 tris (auto)`;
+        this.graph = await this.pool.analyzeMesh(
+          this.rawFileBytes,
+          this.currentModelName,
+          this.prepParams,
+        );
+      }
+
+      await this.runSolveOnly(refitCamera);
+    } catch (err) {
+      this.renderErrorBanner(String(err));
+    }
+  }
+
+  private async runSolveOnly(refitCamera: boolean): Promise<void> {
+    if (!this.graph) return;
+    try {
+      this.stlCache.clear();
+      this.showingFitGauge = false;
+      this.frame = await this.pool.solveFrame(this.graph, this.frameParams);
+      this.selectedConnectorIdx = Math.min(
+        this.selectedConnectorIdx,
+        Math.max(0, this.frame.connectors.length - 1),
+      );
+  
+      this.assemblyView.updateFrame(this.graph, this.frame, this.frameParams, refitCamera);
+      this.renderMetricsAndDiagnostics();
+      this.renderConnectorSelect();
+      this.renderCutListAndStock();
+      this.selectConnector(this.selectedConnectorIdx);
+    } catch (err) {
+      this.renderErrorBanner(String(err));
+    }
+  }
+
+  private renderErrorBanner(msg: string): void {
+    const diagList = document.getElementById('diag-list')!;
+    diagList.innerHTML = `<div class="diag-item error"><strong>Error:</strong> ${msg}</div>`;
+  }
+
+  private renderMetricsAndDiagnostics(): void {
+    if (!this.frame) return;
+    const s = this.frame.summary;
+    document.getElementById('m-hubs')!.textContent = String(s.connector_count);
+    document.getElementById('m-struts')!.textContent = String(s.edge_count);
+    document.getElementById('m-length')!.textContent = `${(s.total_cut_length_mm / 1000).toFixed(2)} m`;
+    document.getElementById('m-stock')!.textContent = `${s.stock_pipes_needed} pcs`;
+    document.getElementById('phys-dim-meta')!.textContent =
+      `${s.physical_size_mm[0].toFixed(0)}×${s.physical_size_mm[1].toFixed(0)}×${s.physical_size_mm[2].toFixed(0)} mm`;
+
+    const pill = document.getElementById('m-status')!;
+    if (s.error_count > 0) {
+      pill.className = 'pill pill-err';
+      pill.textContent = `${s.error_count} Error${s.error_count > 1 ? 's' : ''}`;
+    } else if (s.warning_count > 0) {
+      pill.className = 'pill pill-warn';
+      pill.textContent = `${s.warning_count} Warn`;
+    } else {
+      pill.className = 'pill pill-ok';
+      pill.textContent = 'Printable';
+    }
+
+    const diagList = document.getElementById('diag-list')!;
+    document.getElementById('diag-count')!.textContent = `${this.frame.diagnostics.length} notes`;
+    if (this.frame.diagnostics.length === 0) {
+      diagList.innerHTML = `<div class="diag-item" style="background:var(--ok-soft);border-color:#bfe3cd;color:var(--ok);">
+        All ${s.connector_count} connectors and ${s.edge_count} struts pass clearance, angle (min ${s.min_branch_angle_deg}°), and printer bed checks.
+      </div>`;
+    } else {
+      diagList.innerHTML = this.frame.diagnostics
+        .map(
+          (d, idx) =>
+            `<div class="diag-item ${d.severity}" data-diag-idx="${idx}">
+              <strong>${d.code.replace(/_/g, ' ')}:</strong> ${d.message}
+            </div>`,
+        )
+        .join('');
+      diagList.querySelectorAll<HTMLElement>('[data-diag-idx]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const d = this.frame!.diagnostics[parseInt(el.dataset.diagIdx!, 10)];
+          if (d.edge_indices.length > 0) {
+            this.selectEdge(d.edge_indices[0]);
+          } else if (d.connector_indices.length > 0) {
+            this.selectConnector(d.connector_indices[0]);
+          }
+        });
+      });
+    }
+  }
+
+  private renderConnectorSelect(): void {
+    if (!this.frame) return;
+    const sel = document.getElementById('connector-select') as HTMLSelectElement;
+    sel.innerHTML = this.frame.connectors
+      .map((c) => {
+        const flag = c.status === 'error' ? ' [!]' : c.status === 'warn' ? ' [~]' : '';
+        return `<option value="${c.index}">${c.id} (${c.branches.length}-way)${flag}</option>`;
+      })
+      .join('');
+    sel.value = String(this.selectedConnectorIdx);
+  }
+
+  private selectConnector(idx: number): void {
+    if (!this.frame || idx < 0 || idx >= this.frame.connectors.length) return;
+    this.selectedConnectorIdx = idx;
+    this.showingFitGauge = false;
+
+    const sel = document.getElementById('connector-select') as HTMLSelectElement;
+    sel.value = String(idx);
+    this.assemblyView.setSelection(idx, null);
+
+    const conn = this.frame.connectors[idx];
+    document.getElementById('cs-deg')!.textContent = `${conn.branches.length}-way`;
+    document.getElementById('cs-ang')!.textContent = `${conn.min_angle_deg.toFixed(1)}°`;
+    document.getElementById('cs-box')!.textContent = `~${conn.approx_span_mm.toFixed(0)} mm`;
+
+    const tbody = document.getElementById('branch-tbody')!;
+    tbody.innerHTML = conn.branches
+      .map((b) => {
+        const edge = this.frame!.edges[b.edge_index];
+        return `<tr class="clickable" data-edge-idx="${b.edge_index}">
+          <td><span class="tag-engraved">${b.label_text}</span></td>
+          <td class="mono">${b.target_connector_id}.${b.target_branch_index}</td>
+          <td class="mono">${b.stop_offset_mm.toFixed(1)} mm</td>
+          <td class="mono"><strong>${edge.cut_length_mm.toFixed(1)} mm</strong></td>
+        </tr>`;
+      })
+      .join('');
+
+    tbody.querySelectorAll<HTMLElement>('[data-edge-idx]').forEach((row) => {
+      row.addEventListener('click', () => {
+        this.selectEdge(parseInt(row.dataset.edgeIdx!, 10));
+      });
+    });
+
+    void this.refreshConnectorPreview();
+  }
+
+  private selectEdge(edgeIdx: number): void {
+    if (!this.frame || edgeIdx < 0 || edgeIdx >= this.frame.edges.length) return;
+    const edge = this.frame.edges[edgeIdx];
+    this.assemblyView.setSelection(edge.from_connector_idx, edgeIdx);
+
+    // Highlight in cut list table if visible
+    document.querySelectorAll<HTMLElement>('#edges-tbody tr').forEach((tr) => {
+      tr.classList.toggle('selected', parseInt(tr.dataset.edgeIdx ?? '-1', 10) === edgeIdx);
+    });
+  }
+
+  private async refreshConnectorPreview(): Promise<void> {
+    if (!this.frame) return;
+    if (this.showingFitGauge) {
+      await this.previewFitGauge();
+      return;
+    }
+
+    const conn = this.frame.connectors[this.selectedConnectorIdx];
+    const token = ++this.inspectorGenToken;
+    const loading = document.getElementById('inspector-loading')!;
+    const badge = document.getElementById('inspector-stl-badge')!;
+
+    let stl = this.stlCache.get(conn.id);
+    if (!stl) {
+      loading.classList.add('visible');
+      badge.textContent = `${conn.id} · Meshing SDF…`;
+      const t0 = performance.now();
+      try {
+        stl = await this.pool.generateConnectorStl(conn, this.frameParams);
+        if (token !== this.inspectorGenToken) return;
+        this.stlCache.set(conn.id, stl);
+        const dt = Math.round(performance.now() - t0);
+        const info = this.connectorView.loadBinaryStl(stl);
+        this.currentInspectorStl = stl;
+        this.currentInspectorFilename = `${conn.id}_${conn.branches.length}way.stl`;
+        badge.textContent = `${conn.id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris (${dt} ms)`;
+      } catch (err) {
+        badge.textContent = `${conn.id} · Error`;
+        console.error(err);
+      } finally {
+        if (token === this.inspectorGenToken) {
+          loading.classList.remove('visible');
+        }
+      }
+    } else {
+      const info = this.connectorView.loadBinaryStl(stl);
+      this.currentInspectorStl = stl;
+      this.currentInspectorFilename = `${conn.id}_${conn.branches.length}way.stl`;
+      badge.textContent = `${conn.id} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm · ${(info.triangleCount / 1000).toFixed(1)}k tris`;
+    }
+  }
+
+  private async previewFitGauge(): Promise<void> {
+    this.showingFitGauge = true;
+    this.switchTab('inspector');
+    const token = ++this.inspectorGenToken;
+    const loading = document.getElementById('inspector-loading')!;
+    const badge = document.getElementById('inspector-stl-badge')!;
+    loading.classList.add('visible');
+    badge.textContent = 'Fit-Test Strip · Meshing…';
+
+    try {
+      const stl = await this.pool.generateFitGaugeStl(this.frameParams);
+      if (token !== this.inspectorGenToken) return;
+      const info = this.connectorView.loadBinaryStl(stl);
+      this.currentInspectorStl = stl;
+      this.currentInspectorFilename = `fit_test_gauge_${this.frameParams.pipe_od_mm}mm.stl`;
+      badge.textContent = `Fit-Test Strip (-0.1 to +0.45 mm) · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm`;
+    } catch (err) {
+      badge.textContent = 'Fit-Test Strip · Error';
+      this.renderErrorBanner(String(err));
+      console.error('previewFitGauge failed:', err);
+    } finally {
+      if (token === this.inspectorGenToken) {
+        loading.classList.remove('visible');
+      }
+    }
+  }
+
+  private renderCutListAndStock(): void {
+    if (!this.frame) return;
+
+    // Cut Groups
+    document.getElementById('groups-meta')!.textContent = `${this.frame.cut_groups.length} lengths`;
+    document.getElementById('groups-tbody')!.innerHTML = this.frame.cut_groups
+      .map(
+        (g) => `<tr>
+          <td><strong>${g.group_id}</strong></td>
+          <td class="mono"><strong>${g.nominal_length_mm.toFixed(1)} mm</strong></td>
+          <td class="mono">${g.count}</td>
+          <td class="mono" style="font-size:10.5px;color:var(--ink-secondary);">${g.edge_ids.slice(0, 6).join(', ')}${g.edge_ids.length > 6 ? ` +${g.edge_ids.length - 6}` : ''}</td>
+        </tr>`,
+      )
+      .join('');
+
+    // Individual Edges
+    const edgesTbody = document.getElementById('edges-tbody')!;
+    edgesTbody.innerHTML = this.frame.edges
+      .map((e) => {
+        const pillCls =
+          e.status === 'error' ? 'pill-err' : e.status === 'warn' ? 'pill-warn' : 'pill-ok';
+        return `<tr class="clickable" data-edge-idx="${e.index}">
+          <td class="mono"><strong>${e.id}</strong></td>
+          <td class="mono"><strong>${e.cut_length_mm.toFixed(1)}</strong></td>
+          <td class="mono">${e.from_connector_id}.${e.from_branch} &harr; ${e.to_connector_id}.${e.to_branch}</td>
+          <td><span class="pill ${pillCls}">${e.status === 'ok' ? e.cut_group : e.status.toUpperCase()}</span></td>
+        </tr>`;
+      })
+      .join('');
+
+    edgesTbody.querySelectorAll<HTMLElement>('[data-edge-idx]').forEach((row) => {
+      row.addEventListener('click', () => {
+        this.selectEdge(parseInt(row.dataset.edgeIdx!, 10));
+      });
+    });
+
+    // 1D Stock Pipe Plan
+    document.getElementById('stock-meta')!.textContent =
+      `${this.frame.stock_plan.length} pipes · ${(this.frame.summary.total_waste_mm / 1000).toFixed(2)} m scrap`;
+    const stockList = document.getElementById('stock-list')!;
+    stockList.innerHTML = this.frame.stock_plan
+      .map((p) => {
+        const segs = p.cuts_mm
+          .map((len, i) => {
+            const pct = Math.max(3, (len / this.frameParams.stock_length_mm) * 100);
+            const eid = p.edge_ids[i];
+            const eIdx = this.frame!.edges.find((x) => x.id === eid)?.index ?? -1;
+            return `<div class="stock-seg" data-edge-idx="${eIdx}" style="width:${pct.toFixed(2)}%" title="${eid}: ${len.toFixed(1)} mm">${eid}</div>`;
+          })
+          .join('');
+        return `<div class="stock-card">
+          <div class="stock-card-hdr">
+            <strong>Stock Pipe #${p.pipe_index}</strong>
+            <span class="mono" style="color:var(--ink-secondary);">${p.used_mm.toFixed(0)} / ${this.frameParams.stock_length_mm} mm (scrap ${p.waste_mm.toFixed(0)} mm)</span>
+          </div>
+          <div class="stock-bar-track">${segs}</div>
+        </div>`;
+      })
+      .join('');
+
+    stockList.querySelectorAll<HTMLElement>('[data-edge-idx]').forEach((seg) => {
+      seg.addEventListener('click', () => {
+        const idx = parseInt(seg.dataset.edgeIdx ?? '-1', 10);
+        if (idx >= 0) this.selectEdge(idx);
+      });
+    });
+  }
+
+  private async exportAllZip(): Promise<void> {
+    if (!this.frame) return;
+    const modal = document.getElementById('export-modal')!;
+    const fill = document.getElementById('export-progress-fill')!;
+    const txt = document.getElementById('export-progress-txt')!;
+    modal.classList.add('visible');
+
+    try {
+      const total = this.frame.connectors.length + 1;
+      let completed = 0;
+      const updateBar = () => {
+        const pct = Math.round((completed / total) * 100);
+        fill.style.width = `${pct}%`;
+        txt.textContent = `${completed} / ${total} parts meshed (${pct}%)`;
+      };
+      updateBar();
+
+      // Generate any connectors not already cached in parallel across the Web Worker pool
+      const missing = this.frame.connectors.filter((c) => !this.stlCache.has(c.id));
+      completed = this.frame.connectors.length - missing.length;
+      updateBar();
+
+      const fresh = await this.pool.generateAllConnectors(missing, this.frameParams, () => {
+        completed++;
+        updateBar();
+      });
+      for (const [k, v] of fresh) {
+        this.stlCache.set(k, v);
+      }
+
+      const gauge = await this.pool.generateFitGaugeStl(this.frameParams);
+      completed++;
+      updateBar();
+
+      downloadProjectZip(this.currentModelName, this.frame, this.frameParams, this.stlCache, gauge);
+    } finally {
+      setTimeout(() => modal.classList.remove('visible'), 350);
+    }
+  }
+}
+
+try {
+  new StrutHubApp();
+} catch (err) {
+  const app = document.getElementById('app');
+  if (app) {
+    app.innerHTML = `<div style="padding:32px;font-family:monospace;color:#c22e2e;">
+      <h2>StrutHub Initialization Error</h2>
+      <pre style="white-space:pre-wrap;background:#fbe8e8;padding:16px;border-radius:6px;">${String(err)}</pre>
+    </div>`;
+  }
+  console.error(err);
+}

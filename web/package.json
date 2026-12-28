@@ -1,0 +1,23 @@
+{
+  "name": "struthub-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "wasm-pack build ../crates/connector-core --target web --release --out-dir ../../web/src/wasm-pkg && npm run build:wasm-js",
+    "build:wasm-js": "RUSTFLAGS='-C target-feature=-bulk-memory,-sign-ext,-nontrapping-fptoint,-reference-types,-multivalue' cargo build --manifest-path ../Cargo.toml --release --no-default-features --target wasm32-unknown-unknown -p connector-core && wasm-opt -Oz ../target/wasm32-unknown-unknown/release/connector_core.wasm -o /tmp/connector_core_min.wasm && wasm2js --enable-mutable-globals -O /tmp/connector_core_min.wasm -o src/wasm-pkg/connector_core_js.js",
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "build:all": "npm run build:wasm && npm run build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@types/three": "^0.188.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.5"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4",
+    "three": "^0.188.0"
+  }
+}

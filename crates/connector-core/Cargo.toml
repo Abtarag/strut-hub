@@ -1,0 +1,21 @@
+[package]
+name = "connector-core"
+version = "0.1.0"
+edition = "2021"
+description = "Rust WebAssembly computational geometry and SDF connector hub generator for StrutHub"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wasm-bindgen"]
+wasm-bindgen = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rustc-hash = "2.1"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
