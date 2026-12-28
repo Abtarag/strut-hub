@@ -1,7 +1,11 @@
+pub mod assembly;
 pub mod symmetry;
 
 use crate::math::{segment_segment_distance, Vec3};
 use crate::mesh::graph::PreparedGraph;
+use crate::solver::assembly::{
+    compute_assembly_plan, compute_stability, AssemblyStep, StabilityReport,
+};
 use crate::solver::symmetry::analyze_symmetry;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -10,30 +14,48 @@ use std::f32::consts::{PI, TAU};
 pub struct FrameParams {
     /// Target physical size (mm) of the largest bounding-box axis of the finished structure.
     pub target_size_mm: f32,
-    /// Outer diameter (mm) of the pipe or dowel stock.
+    /// Outer diameter (round) or outer side width (square) of the pipe/dowel stock (mm).
     pub pipe_od_mm: f32,
-    /// Fit clearance (mm) added to pipe OD for the tightest internal socket bore diameter.
+    /// Inner diameter (round) or inner width (square) for hollow tubes in Male Plug mode (mm).
+    #[serde(default = "default_pipe_id")]
+    pub pipe_id_mm: f32,
+    /// Joint style: "female_socket" (default) or "male_plug".
+    #[serde(default = "default_joint_style")]
+    pub joint_style: String,
+    /// Stock cross-section profile: "round" (default) or "square".
+    #[serde(default = "default_tube_profile")]
+    pub tube_profile: String,
+    /// Fit clearance (mm) added to pipe OD (female) or subtracted from pipe ID (male).
     pub fit_clearance_mm: f32,
-    /// Sleeve wall thickness (mm) around each pipe bore.
+    /// Sleeve wall thickness (mm) around each pipe bore (female sockets).
     pub wall_thickness_mm: f32,
-    /// How deep the pipe seats inside the female socket past the pipe stop (mm).
+    /// How deep the pipe seats inside the female socket / over the male plug (mm).
     pub engagement_depth_mm: f32,
-    /// Smooth-union fillet blend radius (mm) where sleeves meet the hub core.
+    /// Smooth-union fillet blend radius (mm) where branches meet the hub core.
     pub fillet_radius_mm: f32,
-    /// Extra spacing margin (mm) between adjacent internal bores at acute angles.
+    /// Extra spacing margin (mm) between adjacent branches at acute angles.
     pub extra_clearance_mm: f32,
-    /// Optional transverse bolt/screw hole diameter through sleeves (0 = disabled).
+    /// Optional transverse bolt/screw hole diameter through branches (0 = disabled).
     pub fastener_hole_mm: f32,
-    /// Number of internal axial crush ribs per female socket (0 = disabled; typical 4 or 6).
+    /// Number of internal (female) or external (male) crush ribs (0 = disabled; typical 4, 6, 8).
     #[serde(default)]
     pub crush_rib_count: u8,
-    /// Radial protrusion height (mm) of each internal crush rib into the relieved bore (typical 0.30-0.45 mm).
+    /// Radial protrusion height (mm) of each crush rib (typical 0.30-0.45 mm).
     #[serde(default = "default_crush_rib_height")]
     pub crush_rib_height_mm: f32,
     /// Use chiral-aware symmetric Template IDs (T1, T2L/T2R) instead of unique instance IDs (C1..CN).
     #[serde(default)]
     pub template_mode: bool,
-    /// Add 3D-printable debossed connector/branch IDs on sleeves.
+    /// Automatically slot rigid loop-closing female sockets into Open-C drop-in cradles.
+    #[serde(default)]
+    pub enable_closing_sockets: bool,
+    /// Optional user-selected edge indices to force as Open-C drop-in closing struts.
+    #[serde(default)]
+    pub closing_edge_indices: Vec<usize>,
+    /// Automatically merge vertices joined by colliding short edges into a single multi-vertex bridge hub.
+    #[serde(default)]
+    pub merge_short_edges: bool,
+    /// Add 3D-printable debossed connector/branch IDs on branches.
     pub enable_labels: bool,
     /// Add a subtle tactile ring near the mouth of Branch 1.
     pub enable_branch1_ring: bool,
@@ -51,6 +73,15 @@ pub struct FrameParams {
     pub voxel_size_mm: f32,
 }
 
+fn default_pipe_id() -> f32 {
+    15.80 // US 1/2" Sch 40 PVC nominal ID
+}
+fn default_joint_style() -> String {
+    "female_socket".to_string()
+}
+fn default_tube_profile() -> String {
+    "round".to_string()
+}
 fn default_crush_rib_height() -> f32 {
     0.35
 }
@@ -59,7 +90,10 @@ impl Default for FrameParams {
     fn default() -> Self {
         Self {
             target_size_mm: 1200.0,
-            pipe_od_mm: 21.34, // US 1/2" Schedule 40 PVC OD
+            pipe_od_mm: 21.34,
+            pipe_id_mm: 15.80,
+            joint_style: "female_socket".to_string(),
+            tube_profile: "round".to_string(),
             fit_clearance_mm: 0.30,
             wall_thickness_mm: 3.2,
             engagement_depth_mm: 26.0,
@@ -69,12 +103,15 @@ impl Default for FrameParams {
             crush_rib_count: 4,
             crush_rib_height_mm: 0.35,
             template_mode: false,
+            enable_closing_sockets: false,
+            closing_edge_indices: Vec::new(),
+            merge_short_edges: false,
             enable_labels: true,
             enable_branch1_ring: true,
             enable_flat_base: true,
             printer_bed_mm: 220.0,
             cut_group_tolerance_mm: 0.5,
-            stock_length_mm: 3048.0, // 10 ft standard PVC pipe
+            stock_length_mm: 3048.0,
             saw_kerf_mm: 3.0,
             voxel_size_mm: 0.0,
         }
@@ -84,7 +121,6 @@ impl Default for FrameParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchSpec {
     /// 1-based branch number on this connector (1..=degree).
-    /// In Template Mode, this is aligned to the canonical template's port numbering!
     pub branch_index: usize,
     /// Edge index in `SolvedFrame.edges`.
     pub edge_index: usize,
@@ -92,16 +128,22 @@ pub struct BranchSpec {
     pub target_connector_id: String,
     /// Target branch number (1-based) on the remote connector.
     pub target_branch_index: usize,
-    /// Unit direction vector from this connector vertex toward the remote vertex.
+    /// Local origin offset from connector centroid (non-zero only for merged multi-vertex bridge connectors).
+    #[serde(default)]
+    pub origin_offset: [f32; 3],
+    /// Unit direction vector from this branch's vertex origin toward the remote vertex.
     pub dir: [f32; 3],
     /// Optimal outward unit radial direction (perpendicular to `dir`) for placing the debossed label.
     pub label_dir: [f32; 3],
-    /// Distance from mathematical vertex to internal pipe stop (mm).
+    /// Distance from branch vertex origin to pipe stop (mm).
     pub stop_offset_mm: f32,
-    /// Distance from mathematical vertex to outer sleeve mouth (mm).
+    /// Distance from branch vertex origin to outer sleeve mouth / plug tip (mm).
     pub sleeve_tip_mm: f32,
-    /// Minimum angle (degrees) between this branch and any sibling branch at this connector.
+    /// Minimum angle (degrees) between this branch and any sibling branch at its vertex.
     pub min_sibling_angle_deg: f32,
+    /// True if this female socket is cut into an Open-C drop-in closing cradle.
+    #[serde(default)]
+    pub is_closing_socket: bool,
     /// Physical text engraved on this branch (e.g. "C3-1" or "T1-1" for branch 1; "2", "3"... for rest).
     pub label_text: String,
 }
@@ -124,8 +166,14 @@ pub struct ConnectorSpec {
     pub print_id: String,
     /// Physical 3D position in mm (Z-up, base at Z = 0).
     pub position: [f32; 3],
-    /// Estimated outward mesh normal at this vertex.
+    /// Estimated outward mesh normal at this connector.
     pub outward_normal: [f32; 3],
+    /// Local positions of fused nodes inside this connector (length 1 for normal hubs, >=2 for merged bridge hubs).
+    #[serde(default)]
+    pub bridge_nodes: Vec<[f32; 3]>,
+    /// Internal printed beam segments connecting `bridge_nodes` for merged bridge connectors.
+    #[serde(default)]
+    pub bridge_segments: Vec<[usize; 2]>,
     /// Branches ordered canonically 1..=degree.
     pub branches: Vec<BranchSpec>,
     /// Minimum pairwise angle between any two branches at this connector (degrees).
@@ -151,7 +199,7 @@ pub struct TemplateGroupSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolvedEdge {
     pub index: usize,
-    pub id: String, // "E1", "E2", ...
+    pub id: String,
     pub from_connector_idx: usize,
     pub from_connector_id: String,
     pub from_print_id: String,
@@ -160,19 +208,21 @@ pub struct SolvedEdge {
     pub to_connector_id: String,
     pub to_print_id: String,
     pub to_branch: usize,
-    /// Mathematical vertex-to-vertex length (mm).
     pub raw_length_mm: f32,
-    /// Compensated physical cut length (mm): `raw - stop_a - stop_b`.
     pub cut_length_mm: f32,
-    /// Remaining exposed pipe between opposing sleeve mouths (mm): `raw - tip_a - tip_b`.
     pub sleeve_gap_mm: f32,
-    /// Offset subtracted at `from` connector (mm).
     pub from_offset_mm: f32,
-    /// Offset subtracted at `to` connector (mm).
     pub to_offset_mm: f32,
-    /// Cut group letter ("A", "B", ...).
     pub cut_group: String,
-    /// Status: "ok" | "warn" | "error".
+    /// 1-based step in the bottom-to-top assembly sequence.
+    #[serde(default)]
+    pub assembly_step: usize,
+    /// True if both endpoints are already anchored before this strut is installed.
+    #[serde(default)]
+    pub is_closing_strut: bool,
+    /// True if its female sockets are generated as Open-C drop-in closing cradles.
+    #[serde(default)]
+    pub uses_closing_socket: bool,
     pub status: String,
     pub status_note: String,
 }
@@ -209,6 +259,8 @@ pub struct Diagnostic {
 pub struct FrameSummary {
     pub connector_count: usize,
     pub unique_template_count: usize,
+    pub merged_bridge_count: usize,
+    pub closing_socket_edge_count: usize,
     pub edge_count: usize,
     pub total_cut_length_mm: f32,
     pub stock_pipes_needed: usize,
@@ -229,14 +281,45 @@ pub struct SolvedFrame {
     pub edges: Vec<SolvedEdge>,
     pub cut_groups: Vec<CutGroup>,
     pub stock_plan: Vec<StockPipePlan>,
+    pub assembly_steps: Vec<AssemblyStep>,
+    pub stability: StabilityReport,
     pub diagnostics: Vec<Diagnostic>,
     pub summary: FrameSummary,
+}
+
+/// Union-Find helper for merging vertices joined by colliding short edges.
+struct Dsu {
+    parent: Vec<usize>,
+}
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect() }
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
 }
 
 pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<SolvedFrame, String> {
     if graph.vertices.is_empty() || graph.edges.is_empty() {
         return Err("Graph has no vertices or edges to solve.".to_string());
     }
+
+    let is_male = params.joint_style == "male_plug";
+    let is_square = params.tube_profile == "square";
+    // For square stock, the diagonal corner distance is half_side * sqrt(2)
+    let profile_factor: f32 = if is_square { std::f32::consts::SQRT_2 } else { 1.0 };
 
     // 1. Scale raw vertices so largest bounding-box axis == target_size_mm, centered XY, base at Z=0.
     let raw_verts: Vec<Vec3> = graph.vertices.iter().copied().map(Vec3::from_array).collect();
@@ -256,7 +339,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
     let scaled_verts: Vec<Vec3> = raw_verts.iter().map(|&v| (v - center_xy) * scale).collect();
     let physical_size = raw_size * scale;
 
-    // 2. Canonical bottom-to-top spatial ordering of connectors (C1..CN)
+    // 2. Canonical bottom-to-top spatial ordering of raw vertices
     let mut order: Vec<usize> = (0..scaled_verts.len()).collect();
     order.sort_by(|&a, &b| {
         let va = scaled_verts[a];
@@ -270,103 +353,275 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         })
     });
 
-    let mut old_to_conn = vec![0usize; scaled_verts.len()];
+    let mut old_to_v = vec![0usize; scaled_verts.len()];
     for (new_idx, &old_idx) in order.iter().enumerate() {
-        old_to_conn[old_idx] = new_idx;
+        old_to_v[old_idx] = new_idx;
     }
 
-    let positions: Vec<Vec3> = order.iter().map(|&i| scaled_verts[i]).collect();
-    let normals: Vec<Vec3> = order
+    let v_positions: Vec<Vec3> = order.iter().map(|&i| scaled_verts[i]).collect();
+    let v_normals: Vec<Vec3> = order
         .iter()
         .map(|&i| raw_norms.get(i).copied().unwrap_or(Vec3::Z).normalize_or(Vec3::Z))
         .collect();
 
-    let mut mapped_edges: Vec<[usize; 2]> = graph
+    let mut raw_edges: Vec<[usize; 2]> = graph
         .edges
         .iter()
         .map(|&[u, v]| {
-            let cu = old_to_conn[u];
-            let cv = old_to_conn[v];
+            let cu = old_to_v[u];
+            let cv = old_to_v[v];
             if cu < cv { [cu, cv] } else { [cv, cu] }
         })
         .collect();
-    mapped_edges.sort_unstable();
+    raw_edges.sort_unstable();
 
-    let n_conn = positions.len();
-    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_conn];
-    for (ei, &[u, v]) in mapped_edges.iter().enumerate() {
-        adj[u].push((ei, v));
-        adj[v].push((ei, u));
-    }
-
-    // 3. Female-socket clearance math (account for relieved bore wall when crush ribs are enabled!)
-    let rib_relief = if params.crush_rib_count > 0 {
+    // 3. Clearance radius math (Female Socket vs Male Plug, Round vs Square)
+    let rib_relief = if !is_male && params.crush_rib_count > 0 {
         params.crush_rib_height_mm.clamp(0.1, 1.0)
     } else {
         0.0
     };
     let bore_radius = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + rib_relief;
-    let outer_radius = bore_radius + params.wall_thickness_mm;
-    let sep_wall = (params.wall_thickness_mm * 0.7).max(1.6);
-    let effective_clear_radius = bore_radius + sep_wall * 0.5;
-    let d_min = (outer_radius * 0.65).max(3.5);
+    let outer_radius = if is_male {
+        params.pipe_od_mm * 0.5
+    } else {
+        bore_radius + params.wall_thickness_mm
+    };
+    let sep_wall = if is_male {
+        0.8
+    } else {
+        (params.wall_thickness_mm * 0.7).max(1.6)
+    };
+    let effective_clear_radius = if is_male {
+        (params.pipe_od_mm * 0.5 + sep_wall * 0.5) * profile_factor
+    } else {
+        (bore_radius + sep_wall * 0.5) * profile_factor
+    };
+    let d_min = (outer_radius * 0.65 * profile_factor).max(3.5);
     let extra_c = params.extra_clearance_mm.max(0.0);
 
-    let mut branch_order_per_conn: Vec<Vec<(usize, usize, Vec3)>> = Vec::with_capacity(n_conn);
-    let mut edge_branch_lookup: Vec<(usize, usize)> = vec![(0, 0); mapped_edges.len()];
+    // Precompute per-vertex raw offsets to detect colliding short edges (for optional Bridge Merge!)
+    let n_v = v_positions.len();
+    let mut v_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_v];
+    for (ei, &[u, v]) in raw_edges.iter().enumerate() {
+        v_adj[u].push((ei, v));
+        v_adj[v].push((ei, u));
+    }
+
+    let mut prelim_stop: Vec<(f32, f32)> = vec![(d_min, d_min); raw_edges.len()];
+    for vi in 0..n_v {
+        let dirs: Vec<(usize, Vec3)> = v_adj[vi]
+            .iter()
+            .map(|&(ei, nb)| (ei, (v_positions[nb] - v_positions[vi]).normalize_or(Vec3::Z)))
+            .collect();
+        for i in 0..dirs.len() {
+            let mut stop_d = d_min;
+            for j in 0..dirs.len() {
+                if i == j {
+                    continue;
+                }
+                let theta = dirs[i].1.dot(dirs[j].1).clamp(-1.0, 1.0).acos();
+                if theta < PI - 0.01 {
+                    let half = (theta * 0.5).max(0.035);
+                    let dc = effective_clear_radius / half.tan() + extra_c / (2.0 * half.sin());
+                    if dc > stop_d {
+                        stop_d = dc;
+                    }
+                }
+            }
+            let ei = dirs[i].0;
+            if raw_edges[ei][0] == vi {
+                prelim_stop[ei].0 = stop_d;
+            } else {
+                prelim_stop[ei].1 = stop_d;
+            }
+        }
+    }
+
+    // 3b. Optional Short-Edge Bridge Merging: fuse colliding vertex pairs into single bridge hubs!
+    let mut dsu = Dsu::new(n_v);
+    let mut merged_internal_edges = vec![false; raw_edges.len()];
+    if params.merge_short_edges {
+        for (ei, &[u, v]) in raw_edges.iter().enumerate() {
+            let raw_len = (v_positions[v] - v_positions[u]).length();
+            let (su, sv) = prelim_stop[ei];
+            let cut_len = raw_len - su - sv;
+            let sleeve_gap = if is_male {
+                cut_len - 2.0 * params.engagement_depth_mm
+            } else {
+                raw_len - (su + params.engagement_depth_mm) - (sv + params.engagement_depth_mm)
+            };
+            if cut_len <= 4.0 || sleeve_gap < 0.0 {
+                dsu.union(u, v);
+                merged_internal_edges[ei] = true;
+            }
+        }
+    }
+
+    // Group raw vertices into final connectors (size 1 = standard hub, size >=2 = merged bridge hub)
+    let mut root_to_conn: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut conn_member_verts: Vec<Vec<usize>> = Vec::new();
+    let mut v_to_conn = vec![0usize; n_v];
+    for vi in 0..n_v {
+        let r = dsu.find(vi);
+        let ci = *root_to_conn.entry(r).or_insert_with(|| {
+            let idx = conn_member_verts.len();
+            conn_member_verts.push(Vec::new());
+            idx
+        });
+        conn_member_verts[ci].push(vi);
+        v_to_conn[vi] = ci;
+    }
+
+    let n_conn = conn_member_verts.len();
+    let mut positions = Vec::with_capacity(n_conn);
+    let mut normals = Vec::with_capacity(n_conn);
+    let mut bridge_nodes_per_conn: Vec<Vec<[f32; 3]>> = Vec::with_capacity(n_conn);
+    let mut bridge_segs_per_conn: Vec<Vec<[usize; 2]>> = vec![Vec::new(); n_conn];
+    let mut v_local_node_idx = vec![0usize; n_v];
 
     for ci in 0..n_conn {
-        let pos = positions[ci];
+        let members = &conn_member_verts[ci];
+        let mut c_pos = Vec3::ZERO;
+        let mut c_nrm = Vec3::ZERO;
+        for (local_i, &vi) in members.iter().enumerate() {
+            c_pos += v_positions[vi];
+            c_nrm += v_normals[vi];
+            v_local_node_idx[vi] = local_i;
+        }
+        c_pos = c_pos / (members.len() as f32);
+        c_nrm = c_nrm.normalize_or(Vec3::Z);
+        positions.push(c_pos);
+        normals.push(c_nrm);
+
+        let nodes: Vec<[f32; 3]> = members
+            .iter()
+            .map(|&vi| (v_positions[vi] - c_pos).to_array())
+            .collect();
+        bridge_nodes_per_conn.push(nodes);
+    }
+
+    // Separate surviving external cut struts from internal printed bridge segments
+    struct ActiveEdgeInfo {
+        cu: usize,
+        cv: usize,
+        vu: usize,
+        vv: usize,
+    }
+    let mut active_edges: Vec<ActiveEdgeInfo> = Vec::new();
+    for (ei, &[vu, vv]) in raw_edges.iter().enumerate() {
+        let cu = v_to_conn[vu];
+        let cv = v_to_conn[vv];
+        if cu == cv {
+            bridge_segs_per_conn[cu].push([v_local_node_idx[vu], v_local_node_idx[vv]]);
+            let _ = ei;
+            continue;
+        }
+        if cu < cv {
+            active_edges.push(ActiveEdgeInfo { cu, cv, vu, vv });
+        } else {
+            active_edges.push(ActiveEdgeInfo { cu: cv, cv: cu, vu: vv, vv: vu });
+        }
+    }
+
+    let mapped_edges: Vec<[usize; 2]> = active_edges.iter().map(|e| [e.cu, e.cv]).collect();
+
+    // 4. Compute Bottom-to-Top Assembly Order & Ground-Plane CoM Stability
+    let (assembly_steps, auto_closing_flags) = compute_assembly_plan(&positions, &mapped_edges);
+    let stability = compute_stability(&positions, &mapped_edges, params.pipe_od_mm);
+
+    let mut edge_step_lookup = vec![0usize; active_edges.len()];
+    for s in &assembly_steps {
+        if s.edge_index < edge_step_lookup.len() {
+            edge_step_lookup[s.edge_index] = s.step;
+        }
+    }
+
+    // Determine which edges actually receive Open-C closing sockets (female sockets only!)
+    let closing_override: std::collections::HashSet<usize> =
+        params.closing_edge_indices.iter().copied().collect();
+    let mut edge_uses_closing_socket = vec![false; active_edges.len()];
+    if !is_male {
+        for ei in 0..active_edges.len() {
+            if closing_override.contains(&ei)
+                || (params.enable_closing_sockets && auto_closing_flags.get(ei).copied().unwrap_or(false))
+            {
+                edge_uses_closing_socket[ei] = true;
+            }
+        }
+    }
+
+    // Build per-connector incident active branch list: (edge_idx, remote_conn, local_v, remote_v, dir)
+    let mut conn_inc: Vec<Vec<(usize, usize, usize, Vec3)>> = vec![Vec::new(); n_conn];
+    for (ei, ae) in active_edges.iter().enumerate() {
+        let dir_uv = (v_positions[ae.vv] - v_positions[ae.vu]).normalize_or(Vec3::Z);
+        conn_inc[ae.cu].push((ei, ae.cv, ae.vu, dir_uv));
+        conn_inc[ae.cv].push((ei, ae.cu, ae.vv, -dir_uv));
+    }
+
+    // Order branches canonically at each connector
+    let mut edge_branch_lookup: Vec<(usize, usize)> = vec![(0, 0); active_edges.len()];
+    for ci in 0..n_conn {
         let nrm = normals[ci];
         let (ref_t, ref_b) = nrm.orthonormal_basis();
-
-        let mut dirs: Vec<(usize, usize, Vec3)> = adj[ci]
-            .iter()
-            .map(|&(ei, nb)| (ei, nb, (positions[nb] - pos).normalize_or(Vec3::Z)))
-            .collect();
-
-        dirs.sort_by(|a, b| {
-            let ang_a = a.2.dot(ref_b).atan2(a.2.dot(ref_t));
-            let ang_b = b.2.dot(ref_b).atan2(b.2.dot(ref_t));
+        conn_inc[ci].sort_by(|a, b| {
+            let ang_a = a.3.dot(ref_b).atan2(a.3.dot(ref_t));
+            let ang_b = b.3.dot(ref_b).atan2(b.3.dot(ref_t));
             ang_a
                 .partial_cmp(&ang_b)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.2.z.partial_cmp(&b.2.z).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.3.z.partial_cmp(&b.3.z).unwrap_or(std::cmp::Ordering::Equal))
         });
-
-        for (bi, &(ei, _nb, _dir)) in dirs.iter().enumerate() {
+        for (bi, &(ei, _, _, _)) in conn_inc[ci].iter().enumerate() {
             let b_num = bi + 1;
-            if mapped_edges[ei][0] == ci {
+            if active_edges[ei].cu == ci {
                 edge_branch_lookup[ei].0 = b_num;
             } else {
                 edge_branch_lookup[ei].1 = b_num;
             }
         }
-        branch_order_per_conn.push(dirs);
     }
 
-    // 4. Solve offsets, outward label angles, and initial connector specs
+    // 5. Solve exact per-branch offsets, outward label dirs, and connector specs
     let mut connectors: Vec<ConnectorSpec> = Vec::with_capacity(n_conn);
-    let mut edge_offsets: Vec<(f32, f32, f32, f32)> = vec![(0.0, 0.0, 0.0, 0.0); mapped_edges.len()];
+    let mut edge_offsets: Vec<(f32, f32, f32, f32)> = vec![(0.0, 0.0, 0.0, 0.0); active_edges.len()];
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut global_min_angle = 180.0_f32;
+    let mut merged_bridge_count = 0usize;
 
     for ci in 0..n_conn {
         let conn_id = format!("C{}", ci + 1);
-        let dirs = &branch_order_per_conn[ci];
-        let deg = dirs.len();
+        let inc = &conn_inc[ci];
+        let deg = inc.len();
         let mut branches = Vec::with_capacity(deg);
         let mut conn_min_angle = 180.0_f32;
         let mut max_tip = 0.0_f32;
         let mut c_min = Vec3::ZERO;
         let mut c_max = Vec3::ZERO;
 
-        for (i, &(ei, nb, dir_i)) in dirs.iter().enumerate() {
+        for &np in &bridge_nodes_per_conn[ci] {
+            let nv = Vec3::from_array(np);
+            c_min = c_min.min(nv - Vec3::new(outer_radius, outer_radius, outer_radius));
+            c_max = c_max.max(nv + Vec3::new(outer_radius, outer_radius, outer_radius));
+        }
+
+        let is_bridge = bridge_nodes_per_conn[ci].len() > 1;
+        if is_bridge {
+            merged_bridge_count += 1;
+        }
+
+        let sibling_tuples: Vec<(usize, usize, Vec3)> = inc
+            .iter()
+            .map(|&(ei, nb, _, d)| (ei, nb, d))
+            .collect();
+
+        for (i, &(ei, nb, local_vi, dir_i)) in inc.iter().enumerate() {
             let mut stop_d = d_min;
             let mut branch_min_ang = 180.0_f32;
 
-            for (j, &(_, _, dir_j)) in dirs.iter().enumerate() {
-                if i == j {
+            // Compare against sibling branches sharing the same node vertex (or all if standard hub)
+            for (j, &(_, _, other_vi, dir_j)) in inc.iter().enumerate() {
+                if i == j || (is_bridge && other_vi != local_vi) {
                     continue;
                 }
                 let cos_th = dir_i.dot(dir_j).clamp(-1.0, 1.0);
@@ -384,15 +639,44 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 }
             }
 
+            // For bridge hubs, also clear internal bridge beam direction leaving local_vi
+            if is_bridge {
+                let l_node = v_local_node_idx[local_vi];
+                let p_local = Vec3::from_array(bridge_nodes_per_conn[ci][l_node]);
+                for &[a, b] in &bridge_segs_per_conn[ci] {
+                    let other_node = if a == l_node {
+                        Some(b)
+                    } else if b == l_node {
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    if let Some(on) = other_node {
+                        let bdir = (Vec3::from_array(bridge_nodes_per_conn[ci][on]) - p_local)
+                            .normalize_or(Vec3::Z);
+                        let theta = dir_i.dot(bdir).clamp(-1.0, 1.0).acos();
+                        if theta < PI - 0.01 {
+                            let half = (theta * 0.5).max(0.035);
+                            let d_clear =
+                                effective_clear_radius / half.tan() + extra_c / (2.0 * half.sin());
+                            if d_clear > stop_d {
+                                stop_d = d_clear;
+                            }
+                        }
+                    }
+                }
+            }
+
             conn_min_angle = conn_min_angle.min(branch_min_ang);
             let tip_d = stop_d + params.engagement_depth_mm;
-            max_tip = max_tip.max(tip_d);
+            let origin_off = v_positions[local_vi] - positions[ci];
+            let tip_pt = origin_off + dir_i * tip_d;
+            max_tip = max_tip.max(tip_pt.length());
 
-            let tip_pt = dir_i * tip_d;
             c_min = c_min.min(tip_pt - Vec3::new(outer_radius, outer_radius, outer_radius));
             c_max = c_max.max(tip_pt + Vec3::new(outer_radius, outer_radius, outer_radius));
 
-            let label_dir = compute_best_label_dir(dir_i, i, dirs, normals[ci]);
+            let label_dir = compute_best_label_dir(dir_i, i, &sibling_tuples, normals[ci]);
 
             let branch_index = i + 1;
             let label_text = if branch_index == 1 {
@@ -401,7 +685,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 format!("{}", branch_index)
             };
 
-            let target_branch = if mapped_edges[ei][0] == ci {
+            let target_branch = if active_edges[ei].cu == ci {
                 edge_offsets[ei].0 = stop_d;
                 edge_offsets[ei].2 = tip_d;
                 edge_branch_lookup[ei].1
@@ -416,11 +700,13 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 edge_index: ei,
                 target_connector_id: format!("C{}", nb + 1),
                 target_branch_index: target_branch,
+                origin_offset: origin_off.to_array(),
                 dir: dir_i.to_array(),
                 label_dir: label_dir.to_array(),
                 stop_offset_mm: round2(stop_d),
                 sleeve_tip_mm: round2(tip_d),
                 min_sibling_angle_deg: round1(branch_min_ang),
+                is_closing_socket: edge_uses_closing_socket[ei],
                 label_text,
             });
         }
@@ -430,6 +716,19 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         let approx_span = span.x.max(span.y).max(span.z);
 
         let mut status = "ok".to_string();
+        if is_bridge {
+            diagnostics.push(Diagnostic {
+                severity: "info".to_string(),
+                code: "MERGED_BRIDGE".to_string(),
+                message: format!(
+                    "{} is a single-piece {}‑node merged bridge connector eliminating colliding short strut(s).",
+                    conn_id,
+                    bridge_nodes_per_conn[ci].len()
+                ),
+                connector_indices: vec![ci],
+                edge_indices: vec![],
+            });
+        }
         if conn_min_angle < 20.0 {
             status = "warn".to_string();
             diagnostics.push(Diagnostic {
@@ -467,6 +766,8 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             print_id: conn_id,
             position: positions[ci].to_array(),
             outward_normal: normals[ci].to_array(),
+            bridge_nodes: bridge_nodes_per_conn[ci].clone(),
+            bridge_segments: bridge_segs_per_conn[ci].clone(),
             branches,
             min_angle_deg: round1(conn_min_angle),
             max_radius_mm: round2(max_tip),
@@ -475,7 +776,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         });
     }
 
-    // 4b. Chiral-aware SO(3) symmetry deduplication
+    // 5b. Chiral-aware SO(3) symmetry deduplication
     let sym = analyze_symmetry(&connectors);
     let mut template_map: Vec<(String, String, usize, usize, Vec<String>)> = Vec::new();
     for (ci, sa) in sym.iter().enumerate() {
@@ -491,7 +792,6 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         };
 
         if params.template_mode {
-            // Re-number branches to match the canonical template's port numbering under SO(3) rotation!
             for (bi, br) in c.branches.iter_mut().enumerate() {
                 let canonical_port = sa.branch_perm.get(bi).copied().unwrap_or(bi) + 1;
                 br.branch_index = canonical_port;
@@ -500,7 +800,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 } else {
                     format!("{}", canonical_port)
                 };
-                if mapped_edges[br.edge_index][0] == ci {
+                if active_edges[br.edge_index].cu == ci {
                     edge_branch_lookup[br.edge_index].0 = canonical_port;
                 } else {
                     edge_branch_lookup[br.edge_index].1 = canonical_port;
@@ -522,11 +822,10 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         }
     }
 
-    // Update remote target_branch_index after potential template branch alignment
     for ci in 0..n_conn {
         for br in &mut connectors[ci].branches {
             let ei = br.edge_index;
-            br.target_branch_index = if mapped_edges[ei][0] == ci {
+            br.target_branch_index = if active_edges[ei].cu == ci {
                 edge_branch_lookup[ei].1
             } else {
                 edge_branch_lookup[ei].0
@@ -546,17 +845,24 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         })
         .collect();
 
-    // 5. Build SolvedEdges & check short-strut / sleeve-collision errors
-    let mut edges: Vec<SolvedEdge> = Vec::with_capacity(mapped_edges.len());
+    // 6. Build SolvedEdges & collision checks
+    let mut edges: Vec<SolvedEdge> = Vec::with_capacity(active_edges.len());
     let mut total_cut_length = 0.0_f32;
     let mut min_cut = f32::INFINITY;
     let mut max_cut = 0.0_f32;
 
-    for (ei, &[u, v]) in mapped_edges.iter().enumerate() {
-        let raw_len = (positions[v] - positions[u]).length();
+    for (ei, ae) in active_edges.iter().enumerate() {
+        let u = ae.cu;
+        let v = ae.cv;
+        let raw_len = (v_positions[ae.vv] - v_positions[ae.vu]).length();
         let (stop_u, stop_v, tip_u, tip_v) = edge_offsets[ei];
         let cut_len = raw_len - stop_u - stop_v;
-        let sleeve_gap = raw_len - tip_u - tip_v;
+        let sleeve_gap = if is_male {
+            // For male plugs, the two pegs inside the hollow pipe must not collide inside the pipe!
+            cut_len - 2.0 * params.engagement_depth_mm
+        } else {
+            raw_len - tip_u - tip_v
+        };
         let edge_id = format!("E{}", ei + 1);
         let (b_from, b_to) = edge_branch_lookup[ei];
 
@@ -567,7 +873,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 severity: "error".to_string(),
                 code: "NEGATIVE_CUT".to_string(),
                 message: format!(
-                    "{} ({}.{} ↔ {}.{}) has cut length {:.1} mm — connectors overlap. Increase model scale or reduce pipe OD.",
+                    "{} ({}.{} ↔ {}.{}) has cut length {:.1} mm — connectors overlap. Enable 'Merge Colliding Short Edges' or increase scale.",
                     edge_id, connectors[u].id, b_from, connectors[v].id, b_to, cut_len
                 ),
                 connector_indices: vec![u, v],
@@ -585,13 +891,19 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                 severity: "error".to_string(),
                 code: "SLEEVE_COLLISION".to_string(),
                 message: format!(
-                    "{} ({}.{} ↔ {}.{}) sleeves collide by {:.1} mm. Increase model scale or shorten engagement depth.",
-                    edge_id, connectors[u].id, b_from, connectors[v].id, b_to, -sleeve_gap
+                    "{} ({}.{} ↔ {}.{}) {} collide by {:.1} mm. Enable 'Merge Colliding Short Edges', increase scale, or shorten depth.",
+                    edge_id,
+                    connectors[u].id,
+                    b_from,
+                    connectors[v].id,
+                    b_to,
+                    if is_male { "internal plugs" } else { "sleeves" },
+                    -sleeve_gap
                 ),
                 connector_indices: vec![u, v],
                 edge_indices: vec![ei],
             });
-            ("error".to_string(), format!("Sleeves collide ({:.1} mm)", sleeve_gap))
+            ("error".to_string(), format!("Collide ({:.1} mm)", sleeve_gap))
         } else if sleeve_gap < 15.0 {
             if connectors[u].status == "ok" {
                 connectors[u].status = "warn".to_string();
@@ -599,7 +911,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             if connectors[v].status == "ok" {
                 connectors[v].status = "warn".to_string();
             }
-            ("warn".to_string(), format!("Tight gap ({:.1} mm exposed)", sleeve_gap))
+            ("warn".to_string(), format!("Tight gap ({:.1} mm)", sleeve_gap))
         } else {
             ("ok".to_string(), "OK".to_string())
         };
@@ -627,25 +939,29 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
             from_offset_mm: round2(stop_u),
             to_offset_mm: round2(stop_v),
             cut_group: String::new(),
+            assembly_step: edge_step_lookup[ei],
+            is_closing_strut: auto_closing_flags.get(ei).copied().unwrap_or(false),
+            uses_closing_socket: edge_uses_closing_socket[ei],
             status,
             status_note: note,
         });
     }
 
-    // 6. Mid-span non-adjacent strut collision check
+    // 7. Mid-span non-adjacent strut collision check
     if edges.len() <= 800 {
-        let min_clear = params.pipe_od_mm + 1.0;
+        let min_clear = params.pipe_od_mm * profile_factor + 1.0;
         let mut midspan_hits = 0usize;
         for i in 0..edges.len() {
-            let [u1, v1] = mapped_edges[i];
-            let p1 = positions[u1];
-            let q1 = positions[v1];
+            let ae1 = &active_edges[i];
+            let p1 = v_positions[ae1.vu];
+            let q1 = v_positions[ae1.vv];
             for j in (i + 1)..edges.len() {
-                let [u2, v2] = mapped_edges[j];
-                if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                let ae2 = &active_edges[j];
+                if ae1.cu == ae2.cu || ae1.cu == ae2.cv || ae1.cv == ae2.cu || ae1.cv == ae2.cv {
                     continue;
                 }
-                let (dist, _, _) = segment_segment_distance(p1, q1, positions[u2], positions[v2]);
+                let (dist, _, _) =
+                    segment_segment_distance(p1, q1, v_positions[ae2.vu], v_positions[ae2.vv]);
                 if dist < min_clear {
                     midspan_hits += 1;
                     if midspan_hits <= 8 {
@@ -653,7 +969,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
                             severity: "warn".to_string(),
                             code: "MIDSPAN_COLLISION".to_string(),
                             message: format!(
-                                "Non-adjacent struts {} and {} pass within {:.1} mm (< {:.1} mm pipe OD).",
+                                "Non-adjacent struts {} and {} pass within {:.1} mm (< {:.1} mm stock clearance).",
                                 edges[i].id, edges[j].id, dist, min_clear
                             ),
                             connector_indices: vec![],
@@ -673,7 +989,31 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         }
     }
 
-    // 7. Complexity & Rigidity Advisories
+    // 8. Stability, Complexity & Rigidity Advisories
+    if !stability.is_stable {
+        diagnostics.push(Diagnostic {
+            severity: "warn".to_string(),
+            code: "TIPPING_RISK".to_string(),
+            message: format!(
+                "Center of Mass overhangs base support footprint by {:.0} mm ({} ground-contact hubs). Anchor the base or adjust orientation.",
+                -stability.stability_margin_mm, stability.ground_contact_count
+            ),
+            connector_indices: vec![],
+            edge_indices: vec![],
+        });
+    }
+    if is_male && params.pipe_id_mm >= params.pipe_od_mm - 0.5 {
+        diagnostics.push(Diagnostic {
+            severity: "error".to_string(),
+            code: "INVALID_PIPE_ID".to_string(),
+            message: format!(
+                "Pipe ID ({:.1} mm) must be smaller than Pipe OD ({:.1} mm) for Male Plug joints.",
+                params.pipe_id_mm, params.pipe_od_mm
+            ),
+            connector_indices: vec![],
+            edge_indices: vec![],
+        });
+    }
     if connectors.len() > 40 || edges.len() > 120 {
         diagnostics.push(Diagnostic {
             severity: "warn".to_string(),
@@ -697,19 +1037,20 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         });
     }
 
-    // 8. Group cut lengths within tolerance into buckets (A, B, C, ...)
+    // 9. Cut groups & 1D Stock Plan
     let cut_groups = build_cut_groups(&mut edges, params.cut_group_tolerance_mm.max(0.05));
-
-    // 9. 1D Cutting-Stock Optimizer (First-Fit Decreasing)
     let (stock_plan, total_waste) =
         build_stock_plan(&edges, params.stock_length_mm.max(100.0), params.saw_kerf_mm.max(0.0));
 
     let error_count = diagnostics.iter().filter(|d| d.severity == "error").count();
     let warning_count = diagnostics.iter().filter(|d| d.severity == "warn").count();
+    let closing_socket_edge_count = edges.iter().filter(|e| e.uses_closing_socket).count();
 
     let summary = FrameSummary {
         connector_count: connectors.len(),
         unique_template_count: template_groups.len(),
+        merged_bridge_count,
+        closing_socket_edge_count,
         edge_count: edges.len(),
         total_cut_length_mm: round1(total_cut_length),
         stock_pipes_needed: stock_plan.len(),
@@ -733,6 +1074,8 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         edges,
         cut_groups,
         stock_plan,
+        assembly_steps,
+        stability,
         diagnostics,
         summary,
     })

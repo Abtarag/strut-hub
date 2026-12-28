@@ -99,6 +99,7 @@ export function downloadNested3mfExport(
 
 export function buildCutListCsv(frame: SolvedFrame): string {
   const headers = [
+    'Assembly Step',
     'Edge ID',
     'Cut Group',
     'Cut Length (mm)',
@@ -112,10 +113,12 @@ export function buildCutListCsv(frame: SolvedFrame): string {
     'From Offset (mm)',
     'To Offset (mm)',
     'Exposed Pipe Gap (mm)',
+    'Open-C Closing Socket',
     'Status',
     'Notes',
   ];
   const rows = frame.edges.map((e) => [
+    String(e.assembly_step),
     e.id,
     e.cut_group,
     e.cut_length_mm.toFixed(1),
@@ -129,6 +132,7 @@ export function buildCutListCsv(frame: SolvedFrame): string {
     e.from_offset_mm.toFixed(2),
     e.to_offset_mm.toFixed(2),
     e.sleeve_gap_mm.toFixed(1),
+    e.uses_closing_socket ? 'YES' : 'NO',
     e.status.toUpperCase(),
     `"${e.status_note.replace(/"/g, '""')}"`,
   ]);
@@ -143,17 +147,25 @@ export function buildAssemblyReadme(
 ): string {
   const ribInfo =
     params.crush_rib_count > 0
-      ? `${params.crush_rib_count} internal crush ribs (${params.crush_rib_height_mm} mm protrusion; bore wall relieved outward)`
-      : 'Disabled (smooth cylindrical bore)';
+      ? `${params.crush_rib_count} crush ribs (${params.crush_rib_height_mm} mm)`
+      : 'Disabled (smooth fit)';
+  const jointDesc =
+    params.joint_style === 'male_plug'
+      ? `Male Plug / Internal Spigot (OD ${params.pipe_od_mm} mm, ID ${params.pipe_id_mm} mm)`
+      : `Female Socket / External Sleeve (OD ${params.pipe_od_mm} mm, Wall ${params.wall_thickness_mm} mm)`;
+  const stabDesc = frame.stability.is_stable
+    ? `STABLE (+${frame.stability.stability_margin_mm} mm margin inside ${frame.stability.ground_contact_count}-point base)`
+    : `TIPPING RISK (${frame.stability.stability_margin_mm} mm outside base)`;
 
   const lines: string[] = [
     `StrutHub Assembly & Fabrication Package`,
     `=======================================`,
     `Model: ${modelName}`,
     `Physical Dimensions: ${frame.summary.physical_size_mm[0]} x ${frame.summary.physical_size_mm[1]} x ${frame.summary.physical_size_mm[2]} mm`,
-    `Pipe / Dowel OD: ${params.pipe_od_mm} mm (Fit clearance: +${params.fit_clearance_mm} mm)`,
-    `Internal Crush Ribs: ${ribInfo}`,
-    `Socket Wall: ${params.wall_thickness_mm} mm | Engagement Depth: ${params.engagement_depth_mm} mm`,
+    `Stock Profile: ${params.tube_profile.toUpperCase()} | ${jointDesc}`,
+    `Fit Clearance: ${params.fit_clearance_mm} mm | Crush Ribs: ${ribInfo} | Engagement: ${params.engagement_depth_mm} mm`,
+    `Open-C Drop-In Closing Struts: ${frame.summary.closing_socket_edge_count} | Merged Bridge Hubs: ${frame.summary.merged_bridge_count}`,
+    `Ground Stability (CoM): ${stabDesc}`,
     `Labeling Mode: ${params.template_mode ? `Symmetric Templates (${frame.summary.unique_template_count} unique templates for ${frame.summary.connector_count} hubs)` : `Unique Instances (${frame.summary.connector_count} hubs)`}`,
     `Total Cut Length: ${(frame.summary.total_cut_length_mm / 1000).toFixed(2)} m`,
     `Stock Pipes Needed (${params.stock_length_mm} mm, ${params.saw_kerf_mm} mm kerf): ${frame.summary.stock_pipes_needed}`,

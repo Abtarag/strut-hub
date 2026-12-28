@@ -62,6 +62,9 @@ fn match_congruence(
     cand: &ConnectorSpec,
     reflect: bool,
 ) -> Option<Vec<usize>> {
+    if template.bridge_nodes.len() > 1 || cand.bridge_nodes.len() > 1 {
+        return None;
+    }
     let deg = template.branches.len();
     if deg != cand.branches.len() {
         return None;
@@ -71,7 +74,8 @@ fn match_congruence(
     }
     if deg == 1 {
         let d_err = (template.branches[0].stop_offset_mm - cand.branches[0].stop_offset_mm).abs();
-        return if d_err <= OFFSET_TOL_MM { Some(vec![0]) } else { None };
+        let same_slot = template.branches[0].is_closing_socket == cand.branches[0].is_closing_socket;
+        return if d_err <= OFFSET_TOL_MM && same_slot { Some(vec![0]) } else { None };
     }
 
     let t_dirs: Vec<Vec3> = template
@@ -95,18 +99,21 @@ fn match_congruence(
     }
 
     if non_collinear_pair.is_none() {
-        // All branches on template lie on one line (deg == 2 straight coupler)
         if deg == 2 && c_dirs[0].cross(c_dirs[1]).length_sq() < 1e-4 {
             let dot_t = t_dirs[0].dot(t_dirs[1]);
             let dot_c = c_dirs[0].dot(c_dirs[1]);
             if (dot_t - dot_c).abs() < 0.05 {
                 let direct = (template.branches[0].stop_offset_mm - cand.branches[0].stop_offset_mm).abs() <= OFFSET_TOL_MM
-                    && (template.branches[1].stop_offset_mm - cand.branches[1].stop_offset_mm).abs() <= OFFSET_TOL_MM;
+                    && (template.branches[1].stop_offset_mm - cand.branches[1].stop_offset_mm).abs() <= OFFSET_TOL_MM
+                    && template.branches[0].is_closing_socket == cand.branches[0].is_closing_socket
+                    && template.branches[1].is_closing_socket == cand.branches[1].is_closing_socket;
                 if direct {
                     return Some(vec![0, 1]);
                 }
                 let swapped = (template.branches[0].stop_offset_mm - cand.branches[1].stop_offset_mm).abs() <= OFFSET_TOL_MM
-                    && (template.branches[1].stop_offset_mm - cand.branches[0].stop_offset_mm).abs() <= OFFSET_TOL_MM;
+                    && (template.branches[1].stop_offset_mm - cand.branches[0].stop_offset_mm).abs() <= OFFSET_TOL_MM
+                    && template.branches[0].is_closing_socket == cand.branches[1].is_closing_socket
+                    && template.branches[1].is_closing_socket == cand.branches[0].is_closing_socket;
                 if swapped {
                     return Some(vec![1, 0]);
                 }
@@ -120,16 +127,19 @@ fn match_congruence(
     let t_dot = t_dirs[ti0].dot(t_dirs[ti1]);
     let cos_tol = ANG_TOL_RAD.cos();
 
-    // Try mapping candidate branch pair (ci0, ci1) onto template pair (ti0, ti1)
     for ci0 in 0..deg {
-        if (cand.branches[ci0].stop_offset_mm - template.branches[ti0].stop_offset_mm).abs() > OFFSET_TOL_MM {
+        if (cand.branches[ci0].stop_offset_mm - template.branches[ti0].stop_offset_mm).abs() > OFFSET_TOL_MM
+            || cand.branches[ci0].is_closing_socket != template.branches[ti0].is_closing_socket
+        {
             continue;
         }
         for ci1 in 0..deg {
             if ci1 == ci0 {
                 continue;
             }
-            if (cand.branches[ci1].stop_offset_mm - template.branches[ti1].stop_offset_mm).abs() > OFFSET_TOL_MM {
+            if (cand.branches[ci1].stop_offset_mm - template.branches[ti1].stop_offset_mm).abs() > OFFSET_TOL_MM
+                || cand.branches[ci1].is_closing_socket != template.branches[ti1].is_closing_socket
+            {
                 continue;
             }
             if (c_dirs[ci0].dot(c_dirs[ci1]) - t_dot).abs() > 0.04 {
@@ -141,7 +151,6 @@ fn match_congruence(
             };
             let rot = rotation_from_frames(t_frame, c_frame);
 
-            // Verify all branches match uniquely under `rot`
             let mut perm = vec![usize::MAX; deg];
             let mut used_t = vec![false; deg];
             let mut all_ok = true;
@@ -158,6 +167,7 @@ fn match_congruence(
                     if d >= best_dot
                         && (cand.branches[ci].stop_offset_mm - template.branches[ti].stop_offset_mm).abs()
                             <= OFFSET_TOL_MM
+                        && cand.branches[ci].is_closing_socket == template.branches[ti].is_closing_socket
                     {
                         best_dot = d;
                         best_ti = ti;

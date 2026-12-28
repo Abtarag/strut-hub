@@ -5,7 +5,15 @@ import {
   SAMPLE_MODELS,
   TUBE_PRESETS,
 } from './presets';
-import type { ConnectorSpec, FrameParams, MeshPrepParams, PreparedGraph, SolvedFrame } from './types';
+import type {
+  ConnectorSpec,
+  FrameParams,
+  JointStyle,
+  MeshPrepParams,
+  PreparedGraph,
+  SolvedFrame,
+  TubeProfile,
+} from './types';
 import { WasmWorkerPool } from './workers/workerPool';
 import { AssemblyViewport } from './viewport/AssemblyViewport';
 import { ConnectorViewport } from './viewport/ConnectorViewport';
@@ -42,6 +50,9 @@ class StrutHubApp {
   private solveTimer: number | null = null;
   private prepTimer: number | null = null;
 
+  private assemblyStep: number | null = null; // null = full frame
+  private playTimer: number | null = null;
+
   constructor() {
     this.renderShell();
     this.pool = new WasmWorkerPool({
@@ -61,9 +72,7 @@ class StrutHubApp {
       (location.protocol === 'https:' || location.hostname === 'localhost') &&
       !location.hostname.endsWith('scf.usercontent.goog')
     ) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {
-        // Non-fatal in restricted environments
-      });
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
   }
 
@@ -86,7 +95,7 @@ class StrutHubApp {
     ).join('');
     const presetOptions =
       TUBE_PRESETS.map((p) => `<option value="${p.id}">${p.name}</option>`).join('') +
-      `<option value="custom">Custom Outer Diameter...</option>`;
+      `<option value="custom">Custom Stock Dimensions...</option>`;
 
     app.innerHTML = `
       <header class="topbar">
@@ -121,7 +130,7 @@ class StrutHubApp {
         </div>
 
         <div class="header-actions">
-          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-socket tolerance test strip (with matching crush ribs)">Fit-Test Strip</button>
+          <button id="btn-fit-gauge" class="btn" title="Preview &amp; export 5-tolerance test strip matching current profile, joint style &amp; crush ribs">Fit-Test Strip</button>
           <button id="btn-print-guide" class="btn" title="Open printable cut list &amp; stock diagram">Guide</button>
           <button id="btn-export-csv" class="btn">CSV</button>
           <button id="btn-export-3mf" class="btn" title="Auto-nest all hubs onto printer-bed 3MF plates">3MF Plates</button>
@@ -152,7 +161,6 @@ class StrutHubApp {
                 <span class="field-val" id="val-decimate">Full</span>
               </div>
               <input id="in-decimate" type="range" min="0" max="100" step="1" value="100" />
-              <div class="hint-text">Slide left to decimate dense STL uploads into buildable frames.</div>
             </div>
 
             <div class="field">
@@ -166,7 +174,7 @@ class StrutHubApp {
 
           <section class="panel-section">
             <div class="section-header">
-              <h2 class="section-title">2. Scale &amp; Female Sockets</h2>
+              <h2 class="section-title">2. Scale, Stock &amp; Joint Geometry</h2>
               <span class="section-meta" id="phys-dim-meta">—</span>
             </div>
 
@@ -179,13 +187,30 @@ class StrutHubApp {
             </div>
 
             <div class="field">
-              <label for="in-preset" style="display:block;margin-bottom:4px;">Tube / Dowel Preset</label>
+              <label for="in-preset" style="display:block;margin-bottom:4px;">Stock Material Preset</label>
               <select id="in-preset" class="input-select">${presetOptions}</select>
             </div>
 
             <div class="field field-grid">
               <div>
-                <label for="in-od">Tube OD (mm)</label>
+                <label for="in-joint-style">Joint Style</label>
+                <select id="in-joint-style" class="input-select">
+                  <option value="female_socket" selected>Female Socket</option>
+                  <option value="male_plug">Male Plug (Spigot)</option>
+                </select>
+              </div>
+              <div>
+                <label for="in-profile">Cross-Section</label>
+                <select id="in-profile" class="input-select">
+                  <option value="round" selected>Round Tube/Dowel</option>
+                  <option value="square">Square Tube/Wood</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
                 <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
               </div>
               <div>
@@ -194,11 +219,21 @@ class StrutHubApp {
               </div>
             </div>
 
+            <div class="field field-grid" id="row-pipe-id" style="display:none;">
+              <div>
+                <label for="in-id" id="lbl-id">Inner Dia (mm)</label>
+                <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
+              </div>
+              <div style="display:flex;align-items:flex-end;">
+                <div class="hint-text" style="margin:0;">Peg diameter = ID − Clearance (flush OD shoulder).</div>
+              </div>
+            </div>
+
             <div class="field field-grid">
               <div>
-                <label for="in-ribs">Internal Crush Ribs</label>
+                <label for="in-ribs">Crush Ribs</label>
                 <select id="in-ribs" class="input-select">
-                  <option value="0">Off (Smooth Bore)</option>
+                  <option value="0">Off (Smooth Fit)</option>
                   <option value="4" selected>4 Ribs (Recommended)</option>
                   <option value="6">6 Ribs (Heavy Grip)</option>
                   <option value="8">8 Ribs (Fine)</option>
@@ -209,9 +244,6 @@ class StrutHubApp {
                 <input id="in-rib-h" class="input-num" type="number" step="0.05" min="0.15" max="0.85" value="0.35" />
               </div>
             </div>
-            <div class="hint-text" style="margin:-6px 0 10px;">
-              Tapered internal ribs grip at OD + Clearance while bore walls relieve outward to prevent socket cracking.
-            </div>
 
             <div class="field field-grid">
               <div>
@@ -219,7 +251,7 @@ class StrutHubApp {
                 <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
               </div>
               <div>
-                <label for="in-engage">Socket Depth (mm)</label>
+                <label for="in-engage">Engagement (mm)</label>
                 <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
               </div>
             </div>
@@ -245,6 +277,14 @@ class StrutHubApp {
               </select>
             </div>
 
+            <label class="checkbox-row">
+              <input id="in-closing-sockets" type="checkbox" />
+              <span>Open-C Closing Sockets <span class="pill pill-teal" id="closing-count-pill" style="margin-left:4px;">Off</span></span>
+            </label>
+            <label class="checkbox-row">
+              <input id="in-merge-bridges" type="checkbox" />
+              <span>Merge Colliding Short Edges (Bridge Hubs)</span>
+            </label>
             <label class="checkbox-row">
               <input id="in-template-mode" type="checkbox" />
               <span>Symmetric Template Mode <span class="pill pill-info" id="sym-savings-pill" style="margin-left:4px;">—</span></span>
@@ -291,8 +331,8 @@ class StrutHubApp {
 
           <section class="panel-section">
             <div class="section-header">
-              <h2 class="section-title">4. Feasibility Diagnostics</h2>
-              <span class="section-meta" id="diag-count">0 issues</span>
+              <h2 class="section-title">4. Feasibility &amp; Stability</h2>
+              <span class="pill pill-ok" id="stability-pill">—</span>
             </div>
             <div class="diag-list" id="diag-list">
               <div class="hint-text">Analyzing structure...</div>
@@ -306,8 +346,9 @@ class StrutHubApp {
           <div class="viewport-overlay-top">
             <div class="viewport-toolbar">
               <button class="toggle-chip active" id="tog-ghost">Ghost Surface</button>
-              <button class="toggle-chip active" id="tog-labels">Connector IDs</button>
-              <button class="toggle-chip" id="tog-xray">X-Ray Sockets</button>
+              <button class="toggle-chip active" id="tog-labels">IDs</button>
+              <button class="toggle-chip" id="tog-xray">X-Ray</button>
+              <button class="toggle-chip" id="tog-stability">Stability / CoM</button>
               <button class="toggle-chip" id="btn-fit-cam">Reset View</button>
             </div>
             <div class="viewport-toolbar" style="padding: 4px 10px; font-family: var(--font-mono); font-size: 11px;" id="model-filename-pill">
@@ -316,8 +357,13 @@ class StrutHubApp {
           </div>
 
           <div class="viewport-overlay-bottom">
-            <div class="viewport-hint">
-              Click any <strong>hub</strong> to inspect its real 3D-printable STL (with internal crush ribs &amp; engravings), or click any <strong>strut</strong> for its cut length.
+            <div class="assembly-scrubber" id="assembly-scrubber">
+              <button class="btn btn-sm" id="btn-step-play" title="Play step-by-step bottom-up assembly order">▶ Play</button>
+              <button class="btn btn-sm" id="btn-step-prev" aria-label="Previous assembly step">◀</button>
+              <input id="in-step-slider" class="scrubber-slider" type="range" min="0" max="60" value="60" />
+              <button class="btn btn-sm" id="btn-step-next" aria-label="Next assembly step">▶</button>
+              <button class="btn btn-sm" id="btn-step-full" title="Show full completed frame">Full</button>
+              <span class="scrubber-info" id="scrubber-info">Full Frame · Click any hub or strut</span>
             </div>
           </div>
         </section>
@@ -418,16 +464,16 @@ class StrutHubApp {
               </table>
 
               <div class="section-header" style="margin:16px 0 6px;">
-                <h3 class="section-title">Individual Strut Wiring</h3>
+                <h3 class="section-title">Individual Strut Wiring (Ordered)</h3>
                 <span class="section-meta">Click row to locate</span>
               </div>
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
+                    <th>Step</th>
                     <th>Cut (mm)</th>
                     <th>From &harr; To</th>
-                    <th>Status</th>
+                    <th>Tag</th>
                   </tr>
                 </thead>
                 <tbody id="edges-tbody"></tbody>
@@ -460,7 +506,7 @@ class StrutHubApp {
       <div class="modal-backdrop" id="export-modal">
         <div class="modal-box">
           <h3 style="margin:0;font-size:15px;" id="export-modal-title">Generating All Connector Solids…</h3>
-          <div class="hint-text" id="export-modal-sub">Meshing smoothly filleted, crush-ribbed hubs via Rust SDF engine</div>
+          <div class="hint-text" id="export-modal-sub">Meshing smoothly filleted hubs via Rust SDF engine</div>
           <div class="progress-track"><div class="progress-fill" id="export-progress-fill"></div></div>
           <div class="mono" style="font-size:11.5px;color:var(--ink-secondary);" id="export-progress-txt">0 / 0</div>
         </div>
@@ -559,7 +605,7 @@ class StrutHubApp {
       this.schedulePrep();
     });
 
-    // Scale & Tube Preset controls
+    // Scale, Preset, Joint Style, Profile
     const inTarget = document.getElementById('in-target-size') as HTMLInputElement;
     inTarget.addEventListener('input', () => {
       this.frameParams.target_size_mm = parseFloat(inTarget.value);
@@ -571,7 +617,9 @@ class StrutHubApp {
     inPreset.addEventListener('change', () => {
       const p = TUBE_PRESETS.find((x) => x.id === inPreset.value);
       if (!p) return;
+      this.frameParams.tube_profile = p.profile;
       this.frameParams.pipe_od_mm = p.pipe_od_mm;
+      this.frameParams.pipe_id_mm = p.pipe_id_mm;
       this.frameParams.wall_thickness_mm = p.wall_thickness_mm;
       this.frameParams.engagement_depth_mm = p.engagement_depth_mm;
       this.frameParams.fillet_radius_mm = p.fillet_radius_mm;
@@ -580,7 +628,21 @@ class StrutHubApp {
       this.scheduleSolve();
     });
 
-    // Crush Ribs controls
+    const inJointStyle = document.getElementById('in-joint-style') as HTMLSelectElement;
+    inJointStyle.addEventListener('change', () => {
+      this.frameParams.joint_style = inJointStyle.value as JointStyle;
+      this.syncProfileLabels();
+      this.scheduleSolve();
+    });
+
+    const inProfile = document.getElementById('in-profile') as HTMLSelectElement;
+    inProfile.addEventListener('change', () => {
+      this.frameParams.tube_profile = inProfile.value as TubeProfile;
+      this.syncProfileLabels();
+      this.scheduleSolve();
+    });
+
+    // Crush Ribs
     const inRibs = document.getElementById('in-ribs') as HTMLSelectElement;
     const inRibH = document.getElementById('in-rib-h') as HTMLInputElement;
     inRibs.addEventListener('change', () => {
@@ -595,7 +657,7 @@ class StrutHubApp {
       this.scheduleSolve();
     });
 
-    // Quality / Voxel Resolution selector
+    // Quality
     const inQuality = document.getElementById('in-quality') as HTMLSelectElement;
     inQuality.addEventListener('change', () => {
       this.frameParams.voxel_size_mm = parseFloat(inQuality.value) || 0.0;
@@ -603,7 +665,19 @@ class StrutHubApp {
       void this.refreshConnectorPreview();
     });
 
-    // Template Mode toggle (requires re-solving branch alignment & labels)
+    // Kinematics & Template Mode toggles (require re-solve)
+    const inClosing = document.getElementById('in-closing-sockets') as HTMLInputElement;
+    inClosing.addEventListener('change', () => {
+      this.frameParams.enable_closing_sockets = inClosing.checked;
+      this.scheduleSolve();
+    });
+
+    const inMergeBridges = document.getElementById('in-merge-bridges') as HTMLInputElement;
+    inMergeBridges.addEventListener('change', () => {
+      this.frameParams.merge_short_edges = inMergeBridges.checked;
+      this.scheduleSolve();
+    });
+
     const inTemplate = document.getElementById('in-template-mode') as HTMLInputElement;
     inTemplate.addEventListener('change', () => {
       this.frameParams.template_mode = inTemplate.checked;
@@ -621,6 +695,7 @@ class StrutHubApp {
       });
     };
     bindNum('in-od', 'pipe_od_mm', true);
+    bindNum('in-id', 'pipe_id_mm', true);
     bindNum('in-clear', 'fit_clearance_mm');
     bindNum('in-wall', 'wall_thickness_mm');
     bindNum('in-engage', 'engagement_depth_mm');
@@ -662,8 +737,47 @@ class StrutHubApp {
       this.assemblyView.setDisplayOptions({ xray: active });
     });
 
+    const togStab = document.getElementById('tog-stability')!;
+    togStab.addEventListener('click', () => {
+      const active = togStab.classList.toggle('active');
+      this.assemblyView.setDisplayOptions({ stability: active });
+    });
+
     document.getElementById('btn-fit-cam')!.addEventListener('click', () => {
       this.assemblyView.fitCamera();
+    });
+
+    // Assembly Step Scrubber controls
+    const stepSlider = document.getElementById('in-step-slider') as HTMLInputElement;
+    stepSlider.addEventListener('input', () => {
+      this.stopAssemblyPlayback();
+      const val = parseInt(stepSlider.value, 10);
+      const maxSteps = this.frame?.assembly_steps.length ?? 0;
+      this.setAssemblyStep(val >= maxSteps ? null : Math.max(1, val));
+    });
+    document.getElementById('btn-step-prev')!.addEventListener('click', () => {
+      this.stopAssemblyPlayback();
+      if (!this.frame || this.frame.assembly_steps.length === 0) return;
+      const cur = this.assemblyStep ?? this.frame.assembly_steps.length;
+      this.setAssemblyStep(Math.max(1, cur - 1));
+    });
+    document.getElementById('btn-step-next')!.addEventListener('click', () => {
+      this.stopAssemblyPlayback();
+      if (!this.frame || this.frame.assembly_steps.length === 0) return;
+      const max = this.frame.assembly_steps.length;
+      const cur = this.assemblyStep === null ? 1 : this.assemblyStep + 1;
+      this.setAssemblyStep(cur >= max ? null : cur);
+    });
+    document.getElementById('btn-step-full')!.addEventListener('click', () => {
+      this.stopAssemblyPlayback();
+      this.setAssemblyStep(null);
+    });
+    document.getElementById('btn-step-play')!.addEventListener('click', () => {
+      if (this.playTimer !== null) {
+        this.stopAssemblyPlayback();
+      } else {
+        this.startAssemblyPlayback();
+      }
     });
 
     // Right panel tabs
@@ -704,13 +818,12 @@ class StrutHubApp {
       btnExpand.textContent = isExp ? 'Close' : 'Expand';
     });
 
-    // Single & Batch Exports
+    // Exports
     document.getElementById('btn-download-single-stl')!.addEventListener('click', () => {
       if (this.currentInspectorStl) {
         downloadStl(this.currentInspectorStl, this.currentInspectorFilename);
       }
     });
-
     document.getElementById('btn-download-single-3mf')!.addEventListener('click', () => {
       if (this.currentInspectorStl) {
         const mfName = this.currentInspectorFilename.replace(/\.stl$/i, '.3mf');
@@ -722,30 +835,34 @@ class StrutHubApp {
         );
       }
     });
-
     document.getElementById('btn-fit-gauge')!.addEventListener('click', () => {
       void this.previewFitGauge();
     });
-
     document.getElementById('btn-export-csv')!.addEventListener('click', () => {
       if (!this.frame) return;
       const csv = buildCutListCsv(this.frame);
       const base = this.currentModelName.replace(/\.[^.]+$/, '');
       triggerDownload(new Blob([csv], { type: 'text/csv' }), `${base}_cut_list.csv`);
     });
-
     document.getElementById('btn-print-guide')!.addEventListener('click', () => {
       if (!this.frame) return;
       openPrintableGuide(this.currentModelName, this.frame, this.frameParams);
     });
-
     document.getElementById('btn-export-3mf')!.addEventListener('click', () => {
       void this.exportBatch('3mf');
     });
-
     document.getElementById('btn-export-zip')!.addEventListener('click', () => {
       void this.exportBatch('zip');
     });
+  }
+
+  private syncProfileLabels(): void {
+    const isMale = this.frameParams.joint_style === 'male_plug';
+    const isSq = this.frameParams.tube_profile === 'square';
+    document.getElementById('row-pipe-id')!.style.display = isMale ? 'grid' : 'none';
+    document.getElementById('lbl-od')!.textContent = isSq ? 'Outer Width (mm)' : 'Outer Dia (mm)';
+    document.getElementById('lbl-id')!.textContent = isSq ? 'Inner Width (mm)' : 'Inner Dia (mm)';
+    (document.getElementById('in-closing-sockets') as HTMLInputElement).disabled = isMale;
   }
 
   private syncInputsFromParams(): void {
@@ -753,7 +870,12 @@ class StrutHubApp {
       this.frameParams.target_size_mm,
     );
     document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
+    (document.getElementById('in-joint-style') as HTMLSelectElement).value =
+      this.frameParams.joint_style;
+    (document.getElementById('in-profile') as HTMLSelectElement).value =
+      this.frameParams.tube_profile;
     (document.getElementById('in-od') as HTMLInputElement).value = String(this.frameParams.pipe_od_mm);
+    (document.getElementById('in-id') as HTMLInputElement).value = String(this.frameParams.pipe_id_mm);
     (document.getElementById('in-clear') as HTMLInputElement).value = String(
       this.frameParams.fit_clearance_mm,
     );
@@ -769,6 +891,65 @@ class StrutHubApp {
     (document.getElementById('in-stock') as HTMLInputElement).value = String(
       this.frameParams.stock_length_mm,
     );
+    this.syncProfileLabels();
+  }
+
+  private setAssemblyStep(step: number | null): void {
+    this.assemblyStep = step;
+    this.assemblyView.setAssemblyStep(step);
+    const slider = document.getElementById('in-step-slider') as HTMLInputElement;
+    const info = document.getElementById('scrubber-info')!;
+    const max = this.frame?.assembly_steps.length ?? 0;
+
+    if (step === null || !this.frame || max === 0) {
+      slider.value = String(max);
+      info.textContent = 'Full Frame · Click any hub or strut';
+      return;
+    }
+
+    slider.value = String(step);
+    const st = this.frame.assembly_steps[step - 1];
+    const edge = st ? this.frame.edges[st.edge_index] : null;
+    if (edge) {
+      const tag = edge.uses_closing_socket
+        ? ' [OPEN-C]'
+        : edge.is_closing_strut
+          ? ' [LOOP]'
+          : '';
+      info.textContent = `Step ${step}/${max} · ${edge.id} (${edge.cut_length_mm.toFixed(1)} mm) · ${edge.from_connector_id}.${edge.from_branch}↔${edge.to_connector_id}.${edge.to_branch}${tag}`;
+    }
+  }
+
+  private startAssemblyPlayback(): void {
+    if (!this.frame || this.frame.assembly_steps.length === 0) return;
+    const max = this.frame.assembly_steps.length;
+    const btn = document.getElementById('btn-step-play')!;
+    btn.textContent = '⏸ Pause';
+    if (this.assemblyStep === null || this.assemblyStep >= max) {
+      this.setAssemblyStep(1);
+    }
+    this.playTimer = window.setInterval(() => {
+      if (!this.frame) {
+        this.stopAssemblyPlayback();
+        return;
+      }
+      const next = (this.assemblyStep ?? 0) + 1;
+      if (next > this.frame.assembly_steps.length) {
+        this.stopAssemblyPlayback();
+        this.setAssemblyStep(null);
+      } else {
+        this.setAssemblyStep(next);
+      }
+    }, 480);
+  }
+
+  private stopAssemblyPlayback(): void {
+    if (this.playTimer !== null) {
+      clearInterval(this.playTimer);
+      this.playTimer = null;
+    }
+    const btn = document.getElementById('btn-step-play');
+    if (btn) btn.textContent = '▶ Play';
   }
 
   private switchTab(tab: 'inspector' | 'cutlist' | 'stock'): void {
@@ -781,6 +962,7 @@ class StrutHubApp {
   }
 
   private async loadSample(sampleId: string): Promise<void> {
+    this.stopAssemblyPlayback();
     const meta = SAMPLE_MODELS.find((s) => s.id === sampleId);
     if (meta) {
       this.frameParams.target_size_mm = meta.targetSizeMm;
@@ -851,6 +1033,7 @@ class StrutHubApp {
   private async runSolveOnly(refitCamera: boolean): Promise<void> {
     if (!this.graph) return;
     try {
+      this.stopAssemblyPlayback();
       this.stlCache.clear();
       this.showingFitGauge = false;
       this.frame = await this.pool.solveFrame(this.graph, this.frameParams);
@@ -858,6 +1041,13 @@ class StrutHubApp {
         this.selectedConnectorIdx,
         Math.max(0, this.frame.connectors.length - 1),
       );
+
+      // Reset scrubber range
+      const slider = document.getElementById('in-step-slider') as HTMLInputElement;
+      const maxSteps = Math.max(1, this.frame.assembly_steps.length);
+      slider.min = '1';
+      slider.max = String(maxSteps);
+      this.setAssemblyStep(null);
 
       this.assemblyView.updateFrame(this.graph, this.frame, this.frameParams, refitCamera);
       this.renderMetricsAndDiagnostics();
@@ -890,6 +1080,24 @@ class StrutHubApp {
     document.getElementById('sym-savings-pill')!.textContent =
       `${s.unique_template_count} unique / ${s.connector_count}`;
 
+    const closingPill = document.getElementById('closing-count-pill')!;
+    closingPill.textContent =
+      this.frameParams.joint_style === 'male_plug'
+        ? 'Socket only'
+        : this.frameParams.enable_closing_sockets
+          ? `${s.closing_socket_edge_count} slotted`
+          : 'Off';
+
+    const stab = this.frame.stability;
+    const stabPill = document.getElementById('stability-pill')!;
+    if (stab.is_stable) {
+      stabPill.className = 'pill pill-ok';
+      stabPill.textContent = `Stable +${stab.stability_margin_mm.toFixed(0)} mm`;
+    } else {
+      stabPill.className = 'pill pill-warn';
+      stabPill.textContent = `Tip Risk ${stab.stability_margin_mm.toFixed(0)} mm`;
+    }
+
     const pill = document.getElementById('m-status')!;
     if (s.error_count > 0) {
       pill.className = 'pill pill-err';
@@ -903,10 +1111,9 @@ class StrutHubApp {
     }
 
     const diagList = document.getElementById('diag-list')!;
-    document.getElementById('diag-count')!.textContent = `${this.frame.diagnostics.length} notes`;
     if (this.frame.diagnostics.length === 0) {
       diagList.innerHTML = `<div class="diag-item" style="background:var(--ok-soft);border-color:#bfe3cd;color:var(--ok);">
-        All ${s.connector_count} connectors (${s.unique_template_count} unique SO(3) templates) and ${s.edge_count} struts pass clearance, angle (min ${s.min_branch_angle_deg}°), and bed checks.
+        All ${s.connector_count} hubs (${s.unique_template_count} unique SO(3) templates) and ${s.edge_count} struts pass clearance, angle (min ${s.min_branch_angle_deg}°), bed, and CoM stability (${stab.ground_contact_count} base points) checks.
       </div>`;
     } else {
       diagList.innerHTML = this.frame.diagnostics
@@ -936,9 +1143,10 @@ class StrutHubApp {
     sel.innerHTML = this.frame.connectors
       .map((c) => {
         const flag = c.status === 'error' ? ' [!]' : c.status === 'warn' ? ' [~]' : '';
+        const brTag = c.bridge_nodes.length > 1 ? ' ⚡' : '';
         const lbl = this.frameParams.template_mode
-          ? `${c.id} [${c.template_id}] (${c.branches.length}w)${flag}`
-          : `${c.id} (${c.branches.length}-way)${flag}`;
+          ? `${c.id} [${c.template_id}] (${c.branches.length}w)${brTag}${flag}`
+          : `${c.id} (${c.branches.length}-way)${brTag}${flag}`;
         return `<option value="${c.index}">${lbl}</option>`;
       })
       .join('');
@@ -983,7 +1191,10 @@ class StrutHubApp {
     this.assemblyView.setSelection(idx, null);
 
     const conn = this.frame.connectors[idx];
-    document.getElementById('cs-sym')!.textContent = `${conn.template_id} ×${conn.template_count}`;
+    document.getElementById('cs-sym')!.textContent =
+      conn.bridge_nodes.length > 1
+        ? `Bridge ${conn.bridge_nodes.length}N`
+        : `${conn.template_id} ×${conn.template_count}`;
     document.getElementById('cs-ang')!.textContent = `${conn.min_angle_deg.toFixed(1)}°`;
     document.getElementById('cs-box')!.textContent = `~${conn.approx_span_mm.toFixed(0)} mm`;
 
@@ -991,8 +1202,11 @@ class StrutHubApp {
     tbody.innerHTML = conn.branches
       .map((b) => {
         const edge = this.frame!.edges[b.edge_index];
+        const slotTag = b.is_closing_socket
+          ? ` <span class="pill pill-teal" style="font-size:9.5px;padding:1px 4px;">C-SLOT</span>`
+          : '';
         return `<tr class="clickable" data-edge-idx="${b.edge_index}">
-          <td><span class="tag-engraved">${b.label_text}</span></td>
+          <td><span class="tag-engraved">${b.label_text}</span>${slotTag}</td>
           <td class="mono">${b.target_connector_id}.${b.target_branch_index}</td>
           <td class="mono">${b.stop_offset_mm.toFixed(1)} mm</td>
           <td class="mono"><strong>${edge.cut_length_mm.toFixed(1)} mm</strong></td>
@@ -1031,7 +1245,6 @@ class StrutHubApp {
     }
 
     const conn = this.frame.connectors[this.selectedConnectorIdx];
-    // In Template Mode, mesh the canonical representative so every member shares the exact same cached STL
     const meshTarget = this.frameParams.template_mode
       ? this.frame.connectors.find((c) => c.template_id === conn.template_id && c.is_template_canonical) ?? conn
       : conn;
@@ -1091,11 +1304,14 @@ class StrutHubApp {
       if (token !== this.inspectorGenToken) return;
       const info = this.connectorView.loadBinaryStl(stl);
       this.currentInspectorStl = stl;
-      this.currentInspectorName = `Fit-Test Strip (${this.frameParams.pipe_od_mm}mm)`;
-      this.currentInspectorFilename = `fit_test_gauge_${this.frameParams.pipe_od_mm}mm.stl`;
+      const modeTag = `${this.frameParams.tube_profile}_${this.frameParams.joint_style}`;
+      this.currentInspectorName = `Fit-Test Strip (${modeTag})`;
+      this.currentInspectorFilename = `fit_test_gauge_${modeTag}_${this.frameParams.pipe_od_mm}mm.stl`;
       const ribTag =
         this.frameParams.crush_rib_count > 0 ? ` · ${this.frameParams.crush_rib_count} ribs` : '';
-      badge.textContent = `Fit-Test Strip${ribTag} · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm`;
+      const styleTag = this.frameParams.joint_style === 'male_plug' ? 'Male' : 'Female';
+      const profTag = this.frameParams.tube_profile === 'square' ? 'Sq' : 'Rnd';
+      badge.textContent = `Fit Gauge (${profTag} ${styleTag}${ribTag}) · ${info.sizeMm[0].toFixed(0)}×${info.sizeMm[1].toFixed(0)}×${info.sizeMm[2].toFixed(0)} mm`;
     } catch (err) {
       badge.textContent = 'Fit-Test Strip · Error';
       this.renderErrorBanner(String(err));
@@ -1122,11 +1338,21 @@ class StrutHubApp {
       )
       .join('');
 
+    // Sort Individual Struts by bottom-to-top Assembly Step order!
+    const sortedEdges = [...this.frame.edges].sort((a, b) => a.assembly_step - b.assembly_step);
     const edgesTbody = document.getElementById('edges-tbody')!;
-    edgesTbody.innerHTML = this.frame.edges
+    edgesTbody.innerHTML = sortedEdges
       .map((e) => {
         const pillCls =
-          e.status === 'error' ? 'pill-err' : e.status === 'warn' ? 'pill-warn' : 'pill-ok';
+          e.status === 'error'
+            ? 'pill-err'
+            : e.status === 'warn'
+              ? 'pill-warn'
+              : e.uses_closing_socket
+                ? 'pill-teal'
+                : 'pill-ok';
+        const pillTxt =
+          e.status !== 'ok' ? e.status.toUpperCase() : e.uses_closing_socket ? 'C-SLOT' : e.cut_group;
         const fromStr = this.frameParams.template_mode
           ? `${e.from_connector_id}(${e.from_print_id}).${e.from_branch}`
           : `${e.from_connector_id}.${e.from_branch}`;
@@ -1134,10 +1360,10 @@ class StrutHubApp {
           ? `${e.to_connector_id}(${e.to_print_id}).${e.to_branch}`
           : `${e.to_connector_id}.${e.to_branch}`;
         return `<tr class="clickable" data-edge-idx="${e.index}">
-          <td class="mono"><strong>${e.id}</strong></td>
+          <td class="mono"><strong>#${e.assembly_step}</strong> <span style="color:var(--ink-muted)">${e.id}</span></td>
           <td class="mono"><strong>${e.cut_length_mm.toFixed(1)}</strong></td>
           <td class="mono">${fromStr} &harr; ${toStr}</td>
-          <td><span class="pill ${pillCls}">${e.status === 'ok' ? e.cut_group : e.status.toUpperCase()}</span></td>
+          <td><span class="pill ${pillCls}">${pillTxt}</span></td>
         </tr>`;
       })
       .join('');
@@ -1233,7 +1459,6 @@ class StrutHubApp {
         updateBar('Auto-nesting 3MF build plates…');
       }
 
-      // Let progress text paint before synchronous zip packing
       await new Promise((r) => setTimeout(r, 20));
 
       if (mode === '3mf') {

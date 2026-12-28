@@ -27,9 +27,15 @@ export interface PreparedGraph {
   stats: MeshStats;
 }
 
+export type JointStyle = 'female_socket' | 'male_plug';
+export type TubeProfile = 'round' | 'square';
+
 export interface FrameParams {
   target_size_mm: number;
   pipe_od_mm: number;
+  pipe_id_mm: number;
+  joint_style: JointStyle;
+  tube_profile: TubeProfile;
   fit_clearance_mm: number;
   wall_thickness_mm: number;
   engagement_depth_mm: number;
@@ -39,6 +45,9 @@ export interface FrameParams {
   crush_rib_count: number;
   crush_rib_height_mm: number;
   template_mode: boolean;
+  enable_closing_sockets: boolean;
+  closing_edge_indices: number[];
+  merge_short_edges: boolean;
   enable_labels: boolean;
   enable_branch1_ring: boolean;
   enable_flat_base: boolean;
@@ -54,11 +63,13 @@ export interface BranchSpec {
   edge_index: number;
   target_connector_id: string;
   target_branch_index: number;
+  origin_offset: [number, number, number];
   dir: [number, number, number];
   label_dir: [number, number, number];
   stop_offset_mm: number;
   sleeve_tip_mm: number;
   min_sibling_angle_deg: number;
+  is_closing_socket: boolean;
   label_text: string;
 }
 
@@ -72,6 +83,8 @@ export interface ConnectorSpec {
   print_id: string;
   position: [number, number, number];
   outward_normal: [number, number, number];
+  bridge_nodes: [number, number, number][];
+  bridge_segments: [number, number][];
   branches: BranchSpec[];
   min_angle_deg: number;
   max_radius_mm: number;
@@ -105,6 +118,9 @@ export interface SolvedEdge {
   from_offset_mm: number;
   to_offset_mm: number;
   cut_group: string;
+  assembly_step: number;
+  is_closing_strut: boolean;
+  uses_closing_socket: boolean;
   status: 'ok' | 'warn' | 'error';
   status_note: string;
 }
@@ -126,6 +142,21 @@ export interface StockPipePlan {
   waste_mm: number;
 }
 
+export interface AssemblyStep {
+  step: number;
+  edge_index: number;
+  new_connectors: number[];
+  is_closing_strut: boolean;
+}
+
+export interface StabilityReport {
+  center_of_mass_mm: [number, number, number];
+  support_polygon_xy: [number, number][];
+  ground_contact_count: number;
+  is_stable: boolean;
+  stability_margin_mm: number;
+}
+
 export interface Diagnostic {
   severity: 'error' | 'warn' | 'info';
   code: string;
@@ -137,6 +168,8 @@ export interface Diagnostic {
 export interface FrameSummary {
   connector_count: number;
   unique_template_count: number;
+  merged_bridge_count: number;
+  closing_socket_edge_count: number;
   edge_count: number;
   total_cut_length_mm: number;
   stock_pipes_needed: number;
@@ -156,6 +189,8 @@ export interface SolvedFrame {
   edges: SolvedEdge[];
   cut_groups: CutGroup[];
   stock_plan: StockPipePlan[];
+  assembly_steps: AssemblyStep[];
+  stability: StabilityReport;
   diagnostics: Diagnostic[];
   summary: FrameSummary;
 }

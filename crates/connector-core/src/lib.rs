@@ -380,6 +380,8 @@ mod tests {
             print_id: format!("C{}", idx + 1),
             position: [0.0; 3],
             outward_normal: [0.0, 0.0, 1.0],
+            bridge_nodes: vec![[0.0; 3]],
+            bridge_segments: Vec::new(),
             branches: dirs
                 .iter()
                 .enumerate()
@@ -388,11 +390,13 @@ mod tests {
                     edge_index: bi,
                     target_connector_id: "C9".to_string(),
                     target_branch_index: 1,
+                    origin_offset: [0.0; 3],
                     dir: d.normalize().to_array(),
                     label_dir: [0.0, 0.0, 1.0],
                     stop_offset_mm: 15.0 + bi as f32 * 2.0,
                     sleeve_tip_mm: 40.0 + bi as f32 * 2.0,
                     min_sibling_angle_deg: 50.0,
+                    is_closing_socket: false,
                     label_text: String::new(),
                 })
                 .collect(),
@@ -404,7 +408,6 @@ mod tests {
         let d0 = Vec3::new(1.0, 0.0, 0.2);
         let d1 = Vec3::new(0.2, 1.0, 0.3);
         let d2 = Vec3::new(-0.3, -0.2, 1.0);
-        // Mirror across XZ plane (flip Y) -> opposite handedness!
         let m0 = Vec3::new(d0.x, -d0.y, d0.z);
         let m1 = Vec3::new(d1.x, -d1.y, d1.z);
         let m2 = Vec3::new(d2.x, -d2.y, d2.z);
@@ -436,11 +439,9 @@ mod tests {
         let br = &sdf.branches[0];
         let mid_z = br.stop_offset + 12.0;
         let target_r = (params.pipe_od_mm + params.fit_clearance_mm) * 0.5;
-        // At 45° (rib crest for 4 ribs with half-sector offset), radius target_r + 0.15 mm is SOLID (<0)!
         let ang_crest = std::f32::consts::FRAC_PI_4;
         let p_crest = br.dir * mid_z
             + (br.label_dir * ang_crest.cos() + br.label_up * ang_crest.sin()) * (target_r + 0.15);
-        // At 0° (between ribs), radius target_r + 0.15 mm is RELIEVED AIR (>0)!
         let p_valley = br.dir * mid_z + br.label_dir * (target_r + 0.15);
         assert!(sdf.eval(p_crest) < 0.0, "Crush rib crest should protrude inward as solid");
         assert!(sdf.eval(p_valley) > 0.0, "Relieved bore valley between ribs should remain open air");
@@ -457,5 +458,110 @@ mod tests {
             .filter(|(&(u, v), &cnt)| edge_counts.get(&(v, u)).copied().unwrap_or(0) != cnt)
             .count();
         assert_eq!(holes, 0, "Crush-ribbed connector must be strictly watertight");
+    }
+
+    #[test]
+    fn test_milestone3_square_male_closing_and_stability() {
+        let stl = generate_sample_stl("pyramid").unwrap();
+        let raw = parse_mesh(&stl, "pyramid.stl").unwrap();
+        let (wv, wt, ee) = weld_mesh(&raw);
+        let graph = build_prepared_graph(raw.vertices.len(), raw.triangles.len(), wv, wt, ee, 2.0);
+
+        // 1. Square tubing + Open-C closing sockets + CoM stability
+        let sq_params = FrameParams {
+            target_size_mm: 1200.0,
+            pipe_od_mm: 20.0,
+            tube_profile: "square".to_string(),
+            enable_closing_sockets: true,
+            voxel_size_mm: 0.70,
+            ..FrameParams::default()
+        };
+        let solved_sq = solve_frame(&graph, &sq_params).unwrap();
+        assert_eq!(solved_sq.assembly_steps.len(), 8);
+        assert!(solved_sq.summary.closing_socket_edge_count >= 1, "Expected closing sockets");
+        assert!(solved_sq.stability.is_stable, "Pyramid must be stable");
+        assert_eq!(solved_sq.stability.ground_contact_count, 4);
+        assert!(solved_sq.stability.stability_margin_mm > 200.0);
+
+        // Verify square + open-C closing socket mesh is strictly watertight
+        let closing_conn = solved_sq
+            .connectors
+            .iter()
+            .find(|c| c.branches.iter().any(|b| b.is_closing_socket))
+            .unwrap();
+        let mesh_sq = extract_surface_nets(&ConnectorSdf::from_spec(closing_conn, &sq_params), 0.70);
+        assert!(mesh_sq.triangles.len() > 2000);
+        let mut ec: FxHashMap<(u32, u32), i32> = FxHashMap::default();
+        for &[a, b, c] in &mesh_sq.triangles {
+            *ec.entry((a, b)).or_insert(0) += 1;
+            *ec.entry((b, c)).or_insert(0) += 1;
+            *ec.entry((c, a)).or_insert(0) += 1;
+        }
+        assert_eq!(
+            ec.iter().filter(|(&(u, v), &cnt)| ec.get(&(v, u)).copied().unwrap_or(0) != cnt).count(),
+            0
+        );
+
+        // 2. Male Plug mode watertightness
+        let male_params = FrameParams {
+            target_size_mm: 1200.0,
+            pipe_od_mm: 21.34,
+            pipe_id_mm: 15.80,
+            joint_style: "male_plug".to_string(),
+            voxel_size_mm: 0.70,
+            ..FrameParams::default()
+        };
+        let solved_m = solve_frame(&graph, &male_params).unwrap();
+        let mesh_m = extract_surface_nets(&ConnectorSdf::from_spec(&solved_m.connectors[0], &male_params), 0.70);
+        assert!(mesh_m.triangles.len() > 1500);
+        ec.clear();
+        for &[a, b, c] in &mesh_m.triangles {
+            *ec.entry((a, b)).or_insert(0) += 1;
+            *ec.entry((b, c)).or_insert(0) += 1;
+            *ec.entry((c, a)).or_insert(0) += 1;
+        }
+        assert_eq!(
+            ec.iter().filter(|(&(u, v), &cnt)| ec.get(&(v, u)).copied().unwrap_or(0) != cnt).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_merged_bridge_connectors_resolve_short_edge_collisions() {
+        // Create a wedge with one intentionally short colliding top ridge edge (45 mm on a 1000 mm frame)
+        let verts = vec![
+            crate::math::Vec3::new(-0.5, -0.5, 0.0),
+            crate::math::Vec3::new(0.5, -0.5, 0.0),
+            crate::math::Vec3::new(0.5, 0.5, 0.0),
+            crate::math::Vec3::new(-0.5, 0.5, 0.0),
+            crate::math::Vec3::new(-0.025, 0.0, 0.8),
+            crate::math::Vec3::new(0.025, 0.0, 0.8),
+        ];
+        let tris = vec![
+            [0, 1, 4], [1, 5, 4], [1, 2, 5], [2, 3, 5], [3, 4, 5], [3, 0, 4],
+            [0, 2, 1], [0, 3, 2],
+        ];
+        let graph = build_prepared_graph(verts.len(), tris.len(), verts, tris, Vec::new(), 2.0);
+        let base_params = FrameParams {
+            target_size_mm: 1000.0,
+            merge_short_edges: false,
+            ..FrameParams::default()
+        };
+        let without_merge = solve_frame(&graph, &base_params).unwrap();
+        assert!(without_merge.summary.error_count > 0, "Short 50mm ridge should trigger collision error");
+
+        let merge_params = FrameParams {
+            target_size_mm: 1000.0,
+            merge_short_edges: true,
+            voxel_size_mm: 0.75,
+            ..FrameParams::default()
+        };
+        let with_merge = solve_frame(&graph, &merge_params).unwrap();
+        assert_eq!(with_merge.summary.error_count, 0, "Bridge merge should eliminate short-edge collision!");
+        assert_eq!(with_merge.summary.merged_bridge_count, 1);
+
+        let bridge = with_merge.connectors.iter().find(|c| c.bridge_nodes.len() == 2).unwrap();
+        let mesh = extract_surface_nets(&ConnectorSdf::from_spec(bridge, &merge_params), 0.75);
+        assert!(mesh.triangles.len() > 2000);
     }
 }

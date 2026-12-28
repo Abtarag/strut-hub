@@ -8,16 +8,17 @@ export interface AssemblySelectionCallbacks {
 }
 
 const COLOR_STRUT_OK = 0x3b6c9c;
+const COLOR_STRUT_CLOSING = 0x0e8388; // Teal for Open-C drop-in closing struts
 const COLOR_STRUT_WARN = 0xc9831e;
 const COLOR_STRUT_ERR = 0xc63232;
 const COLOR_STRUT_SELECTED = 0xd4551f;
 
 const COLOR_HUB_OK = 0x343a44;
+const COLOR_HUB_BRIDGE = 0x4f4678; // Distinct anodized slate-indigo for merged bridge hubs
 const COLOR_HUB_WARN = 0xb57214;
 const COLOR_HUB_ERR = 0xc22e2e;
 const COLOR_HUB_SELECTED = 0xd4551f;
 
-/** Convert Rust Z-up mm coords to Three.js Y-up scene coords */
 function toScene(v: [number, number, number]): THREE.Vector3 {
   return new THREE.Vector3(v[0], v[2], -v[1]);
 }
@@ -34,6 +35,7 @@ export class AssemblyViewport {
   private rootGroup = new THREE.Group();
   private ghostGroup = new THREE.Group();
   private labelGroup = new THREE.Group();
+  private stabilityGroup = new THREE.Group();
   private gridHelper: THREE.GridHelper | null = null;
 
   private strutMeshes: THREE.Mesh[] = [];
@@ -49,10 +51,12 @@ export class AssemblyViewport {
   private currentFrame: SolvedFrame | null = null;
   private selectedConnectorIdx = 0;
   private selectedEdgeIdx: number | null = null;
+  private assemblyStepFilter: number | null = null; // null = show full frame
 
   private showGhostMesh = true;
   private showLabels = true;
   private showXray = false;
+  private showStability = false;
 
   constructor(container: HTMLElement, callbacks: AssemblySelectionCallbacks) {
     this.container = container;
@@ -78,7 +82,6 @@ export class AssemblyViewport {
     this.controls.dampingFactor = 0.08;
     this.controls.maxDistance = 25000;
 
-    // Clean industrial architectural studio lighting
     const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d3c8, 1.05);
     this.scene.add(hemi);
 
@@ -91,6 +94,7 @@ export class AssemblyViewport {
     this.scene.add(rim);
 
     this.scene.add(this.ghostGroup);
+    this.scene.add(this.stabilityGroup);
     this.scene.add(this.rootGroup);
     this.scene.add(this.labelGroup);
 
@@ -124,7 +128,7 @@ export class AssemblyViewport {
   private onPointerUp = (e: PointerEvent): void => {
     const dx = e.clientX - this.pointerDownPos.x;
     const dy = e.clientY - this.pointerDownPos.y;
-    if (dx * dx + dy * dy > 25) return; // Ignore orbit drag
+    if (dx * dx + dy * dy > 25) return;
 
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -144,7 +148,12 @@ export class AssemblyViewport {
     }
   };
 
-  setDisplayOptions(opts: { ghost?: boolean; labels?: boolean; xray?: boolean }): void {
+  setDisplayOptions(opts: {
+    ghost?: boolean;
+    labels?: boolean;
+    xray?: boolean;
+    stability?: boolean;
+  }): void {
     if (opts.ghost !== undefined) {
       this.showGhostMesh = opts.ghost;
       this.ghostGroup.visible = this.showGhostMesh;
@@ -153,10 +162,19 @@ export class AssemblyViewport {
       this.showLabels = opts.labels;
       this.labelGroup.visible = this.showLabels;
     }
+    if (opts.stability !== undefined) {
+      this.showStability = opts.stability;
+      this.stabilityGroup.visible = this.showStability;
+    }
     if (opts.xray !== undefined) {
       this.showXray = opts.xray;
       this.applyHighlightColors();
     }
+  }
+
+  setAssemblyStep(step: number | null): void {
+    this.assemblyStepFilter = step;
+    this.applyHighlightColors();
   }
 
   updateFrame(
@@ -168,12 +186,15 @@ export class AssemblyViewport {
     this.currentFrame = frame;
     this.clearSceneGroups();
 
+    const isSquare = params.tube_profile === 'square';
+    const isMale = params.joint_style === 'male_plug';
     const pipeR = params.pipe_od_mm * 0.5;
-    const ribRelief = params.crush_rib_count > 0 ? params.crush_rib_height_mm : 0;
-    const sleeveR =
-      (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + ribRelief + params.wall_thickness_mm;
+    const ribRelief = !isMale && params.crush_rib_count > 0 ? params.crush_rib_height_mm : 0;
+    const sleeveR = isMale
+      ? pipeR
+      : (params.pipe_od_mm + params.fit_clearance_mm) * 0.5 + ribRelief + params.wall_thickness_mm;
 
-    // 1. Scale grid helper cleanly to physical model size
+    // 1. Calibrated ground drafting grid
     const maxDim = Math.max(...frame.summary.physical_size_mm, 500);
     const gridSpan = Math.ceil((maxDim * 1.9) / 200) * 200;
     const divisions = Math.min(40, Math.max(10, Math.round(gridSpan / 100)));
@@ -181,7 +202,7 @@ export class AssemblyViewport {
     this.gridHelper.position.y = -0.5;
     this.scene.add(this.gridHelper);
 
-    // 2. Build translucent ghost surface of original scaled mesh
+    // 2. Translucent ghost original surface
     if (graph.triangles.length > 0 && graph.vertices.length > 0) {
       let bminX = Infinity, bminY = Infinity, bminZ = Infinity;
       let bmaxX = -Infinity, bmaxY = -Infinity, bmaxZ = -Infinity;
@@ -220,7 +241,7 @@ export class AssemblyViewport {
         roughness: 0.9,
         metalness: 0.0,
         transparent: true,
-        opacity: 0.28,
+        opacity: 0.25,
         side: THREE.DoubleSide,
         depthWrite: false,
       });
@@ -228,17 +249,26 @@ export class AssemblyViewport {
       this.ghostGroup.visible = this.showGhostMesh;
     }
 
-    // Shared unit primitives
-    const unitCyl = new THREE.CylinderGeometry(1, 1, 1, 16, 1, false);
+    // 3. Build Ground Support Polygon & Center-of-Mass Plumb-Line Overlay
+    this.buildStabilityOverlay(frame, maxDim);
+    this.stabilityGroup.visible = this.showStability;
+
+    const unitRound = new THREE.CylinderGeometry(1, 1, 1, 16, 1, false);
+    const unitSquare = new THREE.BoxGeometry(2, 1, 2); // half-width 1 in X/Z -> matches cylinder radius 1!
+    const unitStrutGeo = isSquare ? unitSquare : unitRound;
     const unitSphere = new THREE.SphereGeometry(1, 16, 12);
     const upVec = new THREE.Vector3(0, 1, 0);
 
-    // 3. Render compensated cut tubes (struts)
+    // 4. Render compensated cut tubes (struts)
     for (const edge of frame.edges) {
       const cA = frame.connectors[edge.from_connector_idx];
       const cB = frame.connectors[edge.to_connector_idx];
-      const pA = toScene(cA.position);
-      const pB = toScene(cB.position);
+      const brA = cA.branches.find((b) => b.edge_index === edge.index);
+      const brB = cB.branches.find((b) => b.edge_index === edge.index);
+
+      const pA = toScene(cA.position).add(brA ? toScene(brA.origin_offset) : new THREE.Vector3());
+      const pB = toScene(cB.position).add(brB ? toScene(brB.origin_offset) : new THREE.Vector3());
+
       const dir = new THREE.Vector3().subVectors(pB, pA);
       const totalLen = dir.length();
       if (totalLen < 1e-4) continue;
@@ -257,7 +287,7 @@ export class AssemblyViewport {
         roughness: 0.42,
         metalness: 0.12,
       });
-      const mesh = new THREE.Mesh(unitCyl, mat);
+      const mesh = new THREE.Mesh(unitStrutGeo, mat);
       mesh.position.copy(midPt);
       mesh.quaternion.setFromUnitVectors(upVec, unitDir);
       mesh.scale.set(pipeR, Math.max(cutLen, 6), pipeR);
@@ -268,7 +298,7 @@ export class AssemblyViewport {
       this.pickables.push(mesh);
     }
 
-    // 4. Render female-socket vertex connectors + crisp ID badges
+    // 5. Render vertex connectors (including multi-node merged bridge hubs & male/female sleeves)
     const badgeScale = Math.max(maxDim * 0.045, sleeveR * 3.2);
     for (const conn of frame.connectors) {
       const grp = new THREE.Group();
@@ -281,18 +311,43 @@ export class AssemblyViewport {
         metalness: 0.08,
       });
 
-      const core = new THREE.Mesh(unitSphere, hubMat);
-      core.scale.setScalar(sleeveR * 1.12);
-      core.userData = { kind: 'connector', index: conn.index };
-      grp.add(core);
-      this.pickables.push(core);
+      const nodes = conn.bridge_nodes.length > 0 ? conn.bridge_nodes : [[0, 0, 0] as [number, number, number]];
+      for (const n of nodes) {
+        const core = new THREE.Mesh(unitSphere, hubMat);
+        core.position.copy(toScene(n));
+        core.scale.setScalar(sleeveR * (isSquare ? 1.32 : 1.12));
+        core.userData = { kind: 'connector', index: conn.index };
+        grp.add(core);
+        this.pickables.push(core);
+      }
+
+      // Render solid bridge beams connecting fused bridge nodes
+      for (const [ia, ib] of conn.bridge_segments) {
+        if (ia < nodes.length && ib < nodes.length) {
+          const a = toScene(nodes[ia]);
+          const b = toScene(nodes[ib]);
+          const dv = new THREE.Vector3().subVectors(b, a);
+          const dlen = dv.length();
+          if (dlen > 0.1) {
+            const beam = new THREE.Mesh(unitRound, hubMat);
+            beam.position.copy(a).addScaledVector(dv, 0.5);
+            beam.quaternion.setFromUnitVectors(upVec, dv.normalize());
+            beam.scale.set(sleeveR * 0.95, dlen, sleeveR * 0.95);
+            beam.userData = { kind: 'connector', index: conn.index };
+            grp.add(beam);
+            this.pickables.push(beam);
+          }
+        }
+      }
 
       for (const br of conn.branches) {
+        const bOrig = toScene(br.origin_offset);
         const bDir = toScene(br.dir).normalize();
-        const sleeve = new THREE.Mesh(unitCyl, hubMat);
-        sleeve.position.copy(bDir).multiplyScalar(br.sleeve_tip_mm * 0.5);
+        const shownLen = isMale ? br.stop_offset_mm : br.sleeve_tip_mm;
+        const sleeve = new THREE.Mesh(unitStrutGeo, hubMat);
+        sleeve.position.copy(bOrig).addScaledVector(bDir, shownLen * 0.5);
         sleeve.quaternion.setFromUnitVectors(upVec, bDir);
-        sleeve.scale.set(sleeveR, br.sleeve_tip_mm, sleeveR);
+        sleeve.scale.set(sleeveR, Math.max(shownLen, 2.0), sleeveR);
         sleeve.userData = { kind: 'connector', index: conn.index };
         grp.add(sleeve);
         this.pickables.push(sleeve);
@@ -303,7 +358,12 @@ export class AssemblyViewport {
       this.connectorGroups.push(grp);
 
       // Floating ID sprite
-      const badgeLabel = params.template_mode ? `${conn.id}·${conn.template_id}` : conn.id;
+      const isBridge = conn.bridge_nodes.length > 1;
+      const badgeLabel = params.template_mode
+        ? `${conn.id}·${conn.template_id}`
+        : isBridge
+          ? `${conn.id}⚡`
+          : conn.id;
       const sprite = this.createBadgeSprite(badgeLabel, false);
       const outDir = toScene(conn.outward_normal).normalize();
       sprite.position.copy(pos).addScaledVector(outDir, sleeveR * 2.4 + badgeScale * 0.35);
@@ -320,6 +380,71 @@ export class AssemblyViewport {
     if (refitCamera) {
       this.fitCamera();
     }
+  }
+
+  private buildStabilityOverlay(frame: SolvedFrame, maxDim: number): void {
+    const stab = frame.stability;
+    const colorHex = stab.is_stable ? 0x237447 : 0xc22e2e;
+
+    // 1. Ground support polygon on Y = 1.5 mm
+    if (stab.support_polygon_xy.length >= 3) {
+      const shape = new THREE.Shape();
+      stab.support_polygon_xy.forEach(([x, y], idx) => {
+        // Shape sits in XY then rotates -90 deg on X -> (x, y) maps to (x, 0, -y) matching toScene!
+        if (idx === 0) shape.moveTo(x, y);
+        else shape.lineTo(x, y);
+      });
+      shape.closePath();
+
+      const fillGeo = new THREE.ShapeGeometry(shape);
+      fillGeo.rotateX(-Math.PI / 2);
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.16,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const fillMesh = new THREE.Mesh(fillGeo, fillMat);
+      fillMesh.position.y = 1.5;
+      this.stabilityGroup.add(fillMesh);
+
+      const ringPts = stab.support_polygon_xy.map(([x, y]) => new THREE.Vector3(x, 2.5, -y));
+      ringPts.push(ringPts[0].clone());
+      const outlineGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
+      const outlineMat = new THREE.LineBasicMaterial({ color: colorHex });
+      this.stabilityGroup.add(new THREE.Line(outlineGeo, outlineMat));
+    }
+
+    // 2. Center of Mass 3D orb + vertical plumb line + ground projection ring
+    const comPt = toScene(stab.center_of_mass_mm);
+    const groundPt = new THREE.Vector3(comPt.x, 3.0, comPt.z);
+    const orbR = Math.max(maxDim * 0.022, 16);
+
+    const orb = new THREE.Mesh(
+      new THREE.SphereGeometry(orbR, 20, 16),
+      new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.3, metalness: 0.1 }),
+    );
+    orb.position.copy(comPt);
+    this.stabilityGroup.add(orb);
+
+    const plumbGeo = new THREE.BufferGeometry().setFromPoints([comPt, groundPt]);
+    const plumbMat = new THREE.LineDashedMaterial({
+      color: colorHex,
+      dashSize: orbR * 0.9,
+      gapSize: orbR * 0.5,
+    });
+    const plumb = new THREE.Line(plumbGeo, plumbMat);
+    plumb.computeLineDistances();
+    this.stabilityGroup.add(plumb);
+
+    const targetRing = new THREE.Mesh(
+      new THREE.RingGeometry(orbR * 0.75, orbR * 1.35, 32),
+      new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide }),
+    );
+    targetRing.rotation.x = -Math.PI / 2;
+    targetRing.position.copy(groundPt);
+    this.stabilityGroup.add(targetRing);
   }
 
   setSelection(connectorIdx: number, edgeIdx: number | null): void {
@@ -352,23 +477,67 @@ export class AssemblyViewport {
   private applyHighlightColors(): void {
     if (!this.currentFrame) return;
 
+    const stepMax = this.assemblyStepFilter;
+    const activeConnsInStep = new Set<number>();
+    let currentStepEdgeIdx: number | null = null;
+    if (stepMax !== null) {
+      for (const s of this.currentFrame.assembly_steps) {
+        if (s.step <= stepMax) {
+          const e = this.currentFrame.edges[s.edge_index];
+          if (e) {
+            activeConnsInStep.add(e.from_connector_idx);
+            activeConnsInStep.add(e.to_connector_idx);
+          }
+          if (s.step === stepMax) {
+            currentStepEdgeIdx = s.edge_index;
+          }
+        }
+      }
+    }
+
     const selectedEdge =
       this.selectedEdgeIdx !== null ? this.currentFrame.edges[this.selectedEdgeIdx] : null;
 
     this.strutMeshes.forEach((mesh, idx) => {
       const edge = this.currentFrame!.edges[idx];
       const mat = mesh.material as THREE.MeshStandardMaterial;
+
+      if (stepMax !== null) {
+        const isCurrent = idx === currentStepEdgeIdx;
+        const isBuilt = edge.assembly_step <= stepMax;
+        if (isCurrent) {
+          mat.color.setHex(COLOR_STRUT_SELECTED);
+          mat.transparent = false;
+          mat.opacity = 1.0;
+          mat.depthWrite = true;
+        } else if (isBuilt) {
+          mat.color.setHex(edge.uses_closing_socket ? COLOR_STRUT_CLOSING : COLOR_STRUT_OK);
+          mat.transparent = false;
+          mat.opacity = 1.0;
+          mat.depthWrite = true;
+        } else {
+          mat.color.setHex(0xb8b4ab);
+          mat.transparent = true;
+          mat.opacity = 0.14;
+          mat.depthWrite = false;
+        }
+        return;
+      }
+
       if (this.selectedEdgeIdx === idx) {
         mat.color.setHex(COLOR_STRUT_SELECTED);
       } else if (edge.status === 'error') {
         mat.color.setHex(COLOR_STRUT_ERR);
       } else if (edge.status === 'warn') {
         mat.color.setHex(COLOR_STRUT_WARN);
+      } else if (edge.uses_closing_socket) {
+        mat.color.setHex(COLOR_STRUT_CLOSING);
       } else {
         mat.color.setHex(COLOR_STRUT_OK);
       }
       mat.opacity = 1.0;
       mat.transparent = false;
+      mat.depthWrite = true;
     });
 
     this.connectorGroups.forEach((grp, idx) => {
@@ -379,12 +548,25 @@ export class AssemblyViewport {
         (selectedEdge !== null &&
           (selectedEdge.from_connector_idx === idx || selectedEdge.to_connector_idx === idx));
 
+      if (stepMax !== null && !activeConnsInStep.has(idx)) {
+        mat.color.setHex(0xb8b4ab);
+        mat.transparent = true;
+        mat.opacity = 0.12;
+        mat.depthWrite = false;
+        if (this.labelSprites[idx]) this.labelSprites[idx].visible = false;
+        return;
+      }
+
+      if (this.labelSprites[idx]) this.labelSprites[idx].visible = true;
+
       if (isSelected) {
         mat.color.setHex(COLOR_HUB_SELECTED);
       } else if (conn.status === 'error') {
         mat.color.setHex(COLOR_HUB_ERR);
       } else if (conn.status === 'warn') {
         mat.color.setHex(COLOR_HUB_WARN);
+      } else if (conn.bridge_nodes.length > 1) {
+        mat.color.setHex(COLOR_HUB_BRIDGE);
       } else {
         mat.color.setHex(COLOR_HUB_OK);
       }
@@ -393,7 +575,6 @@ export class AssemblyViewport {
       mat.opacity = this.showXray ? 0.45 : 1.0;
       mat.depthWrite = !this.showXray;
 
-      // Update badge sprite style for active selection
       const sprite = this.labelSprites[idx];
       if (sprite) {
         const wasActive = Boolean(sprite.userData.active);
@@ -436,7 +617,7 @@ export class AssemblyViewport {
     ctx.stroke();
 
     ctx.fillStyle = '#ffffff';
-    ctx.font = '600 36px "IBM Plex Mono", monospace';
+    ctx.font = '600 34px "IBM Plex Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, 80, 44);
@@ -451,7 +632,7 @@ export class AssemblyViewport {
       while (group.children.length > 0) {
         const obj = group.children.pop()!;
         obj.traverse((child) => {
-          if (child instanceof THREE.Mesh) {
+          if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
             child.geometry.dispose();
             if (Array.isArray(child.material)) {
               child.material.forEach((m) => m.dispose());
@@ -469,6 +650,7 @@ export class AssemblyViewport {
     disposeGroup(this.rootGroup);
     disposeGroup(this.ghostGroup);
     disposeGroup(this.labelGroup);
+    disposeGroup(this.stabilityGroup);
 
     if (this.gridHelper) {
       this.scene.remove(this.gridHelper);

@@ -547,6 +547,40 @@ input[type='range'] {
   box-shadow: var(--shadow-sm);
 }
 
+.assembly-scrubber {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  pointer-events: auto;
+}
+
+.scrubber-slider {
+  flex: 1;
+  min-width: 90px;
+}
+
+.scrubber-info {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  max-width: 310px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill-teal {
+  background: #dff3f3;
+  color: #0b6d72;
+}
+
 /* Right Panel Tabs */
 .tab-bar {
   display: grid;
