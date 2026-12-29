@@ -301,7 +301,8 @@ export function openPrintableGuide(
       const pal = getGroupPalette(g.group_id);
       return `<div class="len-item">
         <span class="len-swatch" style="background:${pal.stroke};"></span>
-        <span class="mono"><strong>${g.count} pieces</strong> at <strong>${formatLength(g.nominal_length_mm, unit)}</strong></span>
+        <span class="mono"><strong>${formatLength(g.nominal_length_mm, unit)}</strong></span>
+        <span class="mono len-qty">× ${g.count}</span>
         <span class="check-box mono">☐</span>
       </div>`;
     })
@@ -317,15 +318,17 @@ export function openPrintableGuide(
         showTapeMarks: true,
         interactive: false,
       });
-      const pipeWord = pat.repeatCount === 1 ? '1 pipe' : `${pat.repeatCount} pipes`;
       const leftover = pat.wasteMm > 0.5 ? `${formatLength(pat.wasteMm, unit)} leftover` : 'no leftover';
-      const checks = pat.pipes.map((p) => `<span>☐ #${p.pipeIndex}</span>`).join('');
+      const checks = pat.pipes.map((p) => `<span>☐ ${p.pipeIndex}</span>`).join('');
       return `<div class="cut-row">
-        <div class="cut-row-hdr">
-          <div><strong>Do this on ${pipeWord}</strong> <span class="muted">· ${leftover}</span></div>
-          <div class="pipe-checks mono">${checks}</div>
+        <div class="cut-qty mono">× ${pat.repeatCount}</div>
+        <div class="cut-row-main">
+          <div class="cut-row-svg">${svg}</div>
+          <div class="cut-row-meta mono">
+            <span class="pipe-checks">${checks}</span>
+            <span class="muted">${leftover}</span>
+          </div>
         </div>
-        <div class="cut-row-svg">${svg}</div>
       </div>`;
     })
     .join('');
@@ -359,23 +362,25 @@ export function openPrintableGuide(
     * { box-sizing: border-box; }
     body { font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #181a1f; max-width: 880px; margin: 24px auto; padding: 0 20px 40px; background: #fff; }
     .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .muted { color: #666c76; font-size: 12px; }
+    .muted { color: #666c76; font-size: 11.5px; }
 
     .hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding-bottom: 14px; border-bottom: 2px solid #181a1f; margin-bottom: 16px; }
     .hdr h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: -0.02em; }
     .summary { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; margin-bottom: 22px; padding: 10px 14px; background: #f7f6f2; border-radius: 6px; }
 
-    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; margin: 24px 0 10px; color: #444952; display: flex; justify-content: space-between; align-items: baseline; }
+    h2 { font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.06em; margin: 24px 0 10px; color: #444952; display: flex; justify-content: space-between; align-items: baseline; }
 
-    .len-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
+    .len-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
     .len-item { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid #d9d6ce; border-radius: 6px; font-size: 13px; }
     .len-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+    .len-qty { color: #565c66; font-weight: 600; }
     .check-box { margin-left: auto; color: #666; }
 
-    .cut-row { padding: 14px 0 12px; border-bottom: 1px solid #e4e1d9; break-inside: avoid; }
+    .cut-row { display: grid; grid-template-columns: 64px 1fr; gap: 12px; align-items: start; padding: 14px 0 12px; border-bottom: 1px solid #e4e1d9; break-inside: avoid; }
     .cut-row:last-child { border-bottom: none; }
-    .cut-row-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; font-size: 13.5px; }
-    .pipe-checks { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: #565c66; }
+    .cut-qty { font-size: 17px; font-weight: 700; color: #181a1f; padding-top: 22px; letter-spacing: -0.02em; }
+    .cut-row-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: #666c76; }
+    .pipe-checks { display: flex; flex-wrap: wrap; gap: 9px; }
 
     .asm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 24px; font-size: 12px; }
     .asm-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid #eceae3; }

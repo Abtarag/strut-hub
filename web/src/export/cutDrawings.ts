@@ -208,6 +208,7 @@ export function renderCutLineSvg(opts: {
   unit: UnitMode;
   showTapeMarks?: boolean;
   interactive?: boolean;
+  activeCutGroup?: string | null;
 }): string {
   const {
     segments,
@@ -216,14 +217,15 @@ export function renderCutLineSvg(opts: {
     unit,
     showTapeMarks = true,
     interactive = true,
+    activeCutGroup = null,
   } = opts;
 
   const W = 640;
-  const H = showTapeMarks ? 64 : 44;
-  const padL = 10;
+  const H = showTapeMarks ? 60 : 40;
+  const padL = 8;
   const padR = 10;
   const trackW = W - padL - padR;
-  const lineY = 30;
+  const lineY = 27;
 
   const toX = (mm: number) =>
     padL + Math.min(1, Math.max(0, mm / Math.max(1, stockLengthMm))) * trackW;
@@ -236,7 +238,7 @@ export function renderCutLineSvg(opts: {
 
   // Left start end-cap tick
   cutTicks.push(
-    `<line x1="${padL}" y1="${lineY - 9}" x2="${padL}" y2="${lineY + 9}" stroke="#181a1f" stroke-width="1.6" />`,
+    `<line x1="${padL}" y1="${lineY - 8}" x2="${padL}" y2="${lineY + 8}" stroke="#181a1f" stroke-width="1.6" />`,
   );
 
   let lastEndMm = 0;
@@ -250,20 +252,25 @@ export function renderCutLineSvg(opts: {
     const lenLabel = formatLength(seg.lengthMm, unit, true);
     const fullLen = formatLength(seg.lengthMm, unit, false);
 
+    const isDimmed = activeCutGroup !== null && activeCutGroup !== seg.cutGroup;
+    const isFocused = activeCutGroup !== null && activeCutGroup === seg.cutGroup;
+    const segOpacity = isDimmed ? '0.28' : '1';
+    const strokeW = isFocused ? '4.5' : '3.5';
+
     const interactiveAttrs = interactive
-      ? `class="cut-line-seg" data-cut-group="${seg.cutGroup}" style="cursor:pointer;"`
-      : '';
+      ? `class="cut-line-seg" data-cut-group="${seg.cutGroup}" style="cursor:pointer;opacity:${segOpacity};"`
+      : `style="opacity:${segOpacity};"`;
 
     const showLabel = w >= (unit === 'in' ? 48 : 30);
 
     segLines.push(`
       <g ${interactiveAttrs}>
         <title>Cut ${fullLen} (mark at ${formatLength(seg.endMm, unit, false)} from left)</title>
-        <rect x="${x1.toFixed(1)}" y="${lineY - 22}" width="${w.toFixed(1)}" height="36" fill="transparent" />
-        <line x1="${x1.toFixed(1)}" y1="${lineY}" x2="${x2.toFixed(1)}" y2="${lineY}" stroke="${pal.stroke}" stroke-width="3.5" stroke-linecap="butt" />
+        <rect x="${x1.toFixed(1)}" y="${lineY - 22}" width="${w.toFixed(1)}" height="34" fill="transparent" />
+        <line x1="${x1.toFixed(1)}" y1="${lineY}" x2="${x2.toFixed(1)}" y2="${lineY}" stroke="${pal.stroke}" stroke-width="${strokeW}" stroke-linecap="butt" />
         ${
           showLabel
-            ? `<text x="${cx.toFixed(1)}" y="${lineY - 11}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#181a1f">${lenLabel}</text>`
+            ? `<text x="${cx.toFixed(1)}" y="${lineY - 10}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="${isFocused ? '700' : '600'}" fill="#181a1f">${lenLabel}</text>`
             : ''
         }
       </g>
@@ -271,7 +278,7 @@ export function renderCutLineSvg(opts: {
 
     // Crisp vertical cut tick mark across the line
     cutTicks.push(
-      `<line x1="${x2.toFixed(1)}" y1="${lineY - 9}" x2="${x2.toFixed(1)}" y2="${lineY + 9}" stroke="#181a1f" stroke-width="1.5" />`,
+      `<line x1="${x2.toFixed(1)}" y1="${lineY - 8}" x2="${x2.toFixed(1)}" y2="${lineY + 8}" stroke="#181a1f" stroke-width="1.5" />`,
     );
 
     tapeTicks.push({
@@ -289,15 +296,20 @@ export function renderCutLineSvg(opts: {
   let scrapMarkup = '';
 
   if (scrapW >= 2) {
-    const scrapLabel = formatLength(wasteMm, unit, true);
+    const scrapNum = formatLength(wasteMm, unit, true);
+    const scrapTxt = scrapW >= (unit === 'in' ? 88 : 74) ? `${scrapNum} left` : scrapNum;
+    const showScrapLabel = scrapW >= (unit === 'in' ? 46 : 32);
     scrapMarkup = `
-      <line x1="${scrapX.toFixed(1)}" y1="${lineY}" x2="${endX.toFixed(1)}" y2="${lineY}" stroke="#b5b0a5" stroke-width="2" stroke-dasharray="4 3" />
-      <line x1="${endX.toFixed(1)}" y1="${lineY - 6}" x2="${endX.toFixed(1)}" y2="${lineY + 6}" stroke="#b5b0a5" stroke-width="1.2" />
-      ${
-        scrapW >= (unit === 'in' ? 46 : 30)
-          ? `<text x="${(scrapX + scrapW * 0.5).toFixed(1)}" y="${lineY - 11}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="500" fill="#9a958b">${scrapLabel}</text>`
-          : ''
-      }
+      <g>
+        <title>Leftover offcut: ${formatLength(wasteMm, unit, false)}</title>
+        <line x1="${scrapX.toFixed(1)}" y1="${lineY}" x2="${endX.toFixed(1)}" y2="${lineY}" stroke="#c2bdb3" stroke-width="1.8" stroke-dasharray="4 3" />
+        <line x1="${endX.toFixed(1)}" y1="${lineY - 5}" x2="${endX.toFixed(1)}" y2="${lineY + 5}" stroke="#c2bdb3" stroke-width="1.2" />
+        ${
+          showScrapLabel
+            ? `<text x="${(scrapX + scrapW * 0.5).toFixed(1)}" y="${lineY - 10}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" font-style="italic" font-weight="500" fill="#9a958b">${scrapTxt}</text>`
+            : ''
+        }
+      </g>
     `;
   }
 
@@ -310,7 +322,7 @@ export function renderCutLineSvg(opts: {
       const anchor = t.isStart ? 'start' : t.x > W - 48 ? 'end' : 'middle';
       if (t.isStart || t.x - lastLabelX >= minSpacing || (t.isEnd && t.x - lastLabelX >= 28)) {
         tapeMarkup.push(
-          `<text x="${t.x.toFixed(1)}" y="${lineY + 24}" text-anchor="${anchor}" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="500" fill="#7d838e">${t.label}</text>`,
+          `<text x="${t.x.toFixed(1)}" y="${lineY + 23}" text-anchor="${anchor}" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="500" fill="#7d838e">${t.label}</text>`,
         );
         lastLabelX = t.x;
       }

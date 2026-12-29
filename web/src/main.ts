@@ -49,7 +49,6 @@ class StrutHubApp {
   private whisperDismissed = false;
   private cutUnit: UnitMode = 'mm';
   private showTapeMarks = true;
-  private completedPipeIndices = new Set<number>();
   private completedEdgeIds = new Set<string>();
   private activeCutGroupFilter: string | null = null;
 
@@ -552,7 +551,6 @@ class StrutHubApp {
 
             <div class="buy-summary-bar">
               <div class="buy-summary-main" id="buy-summary-main">—</div>
-              <span class="cut-progress-pill" id="cut-progress-pill">0 / 0 cut</span>
             </div>
 
             <div class="sheet-tabs" role="tablist">
@@ -599,11 +597,21 @@ class StrutHubApp {
               </div>
             </div>
 
+            <div class="cut-guide-head">
+              <span>Pipes</span>
+              <div class="cut-guide-head-right">
+                <span>Cuts per pipe</span>
+                <span class="cut-guide-head-hint" id="cut-guide-legend">Lengths above · Tape marks below</span>
+              </div>
+            </div>
+
             <div class="pattern-list" id="stock-list"></div>
 
+            <div class="cut-color-key" id="cut-color-key"></div>
+
             <div class="cut-guide-footnote">
-              <span id="cut-guide-legend">Piece lengths above the line · Tape marks from left end below</span>
-              <span>Click any cut to show on 3D model</span>
+              <span>Dashed tail = leftover offcut</span>
+              <span>Click any length to highlight in 3D</span>
             </div>
           </div>
 
@@ -1695,7 +1703,6 @@ class StrutHubApp {
         this.setAssemblyStep(null);
       }
 
-      this.completedPipeIndices.clear();
       this.completedEdgeIds.clear();
       this.activeCutGroupFilter = null;
 
@@ -1966,19 +1973,6 @@ class StrutHubApp {
     this.renderCutListAndStock();
   }
 
-  private updateCutProgressPill(): void {
-    if (!this.frame) return;
-    const totalPipes = this.frame.stock_plan.length;
-    const donePipes = this.completedPipeIndices.size;
-    const pill = document.getElementById('cut-progress-pill');
-    if (!pill) return;
-    pill.textContent =
-      donePipes >= totalPipes && totalPipes > 0
-        ? `${donePipes} / ${totalPipes} pipes cut ✓`
-        : `${donePipes} / ${totalPipes} pipes cut`;
-    pill.classList.toggle('all-done', donePipes >= totalPipes && totalPipes > 0);
-  }
-
   private renderCutListAndStock(): void {
     if (!this.frame) return;
     const frame = this.frame;
@@ -1988,7 +1982,13 @@ class StrutHubApp {
 
     const patterns = buildShopCutPatterns(frame, stockLen, kerf);
 
-    // 1. Plain-English shopping summary strip
+    // Highlight active quick stock preset button
+    document.querySelectorAll<HTMLButtonElement>('[data-stock-preset]').forEach((btn) => {
+      const presetVal = parseFloat(btn.dataset.stockPreset ?? '0');
+      btn.classList.toggle('active', Math.abs(stockLen - presetVal) < 2);
+    });
+
+    // 1. Plain shopping summary strip
     const buyMain = document.getElementById('buy-summary-main')!;
     const pipeWord = frame.stock_plan.length === 1 ? 'pipe' : 'pipes';
     buyMain.innerHTML = `
@@ -1996,25 +1996,19 @@ class StrutHubApp {
       <span class="buy-sep">·</span>
       <span><strong>${frame.edges.length}</strong> pieces (${frame.cut_groups.length} ${frame.cut_groups.length === 1 ? 'length' : 'lengths'})</span>
     `;
-    this.updateCutProgressPill();
 
     const legendEl = document.getElementById('cut-guide-legend');
     if (legendEl) {
       legendEl.textContent = this.showTapeMarks
-        ? 'Piece lengths above the line · Tape marks from left end below'
-        : 'Piece lengths above the line · Vertical ticks show each cut';
+        ? 'Lengths above · Tape marks below'
+        : 'Lengths above · Ticks show cuts';
     }
 
-    // 2. Cutting Guide tab: Minimalist Horizontal Dimension-Line Rows
+    // 2. Cutting Guide tab: Crisp 2-Column (× N | Dimension Line)
     const stockList = document.getElementById('stock-list')!;
     stockList.innerHTML = patterns
       .map((pat) => {
-        const doneCount = pat.pipes.filter((p) => this.completedPipeIndices.has(p.pipeIndex)).length;
-        const isAllDone = doneCount >= pat.repeatCount && pat.repeatCount > 0;
-        const countWord = pat.repeatCount === 1 ? '1 pipe' : `${pat.repeatCount} pipes`;
-        const leftoverTxt =
-          pat.wasteMm > 0.5 ? `${formatLength(pat.wasteMm, unit)} leftover` : 'no leftover';
-
+        const pipeWordRow = pat.repeatCount === 1 ? '1 pipe' : `${pat.repeatCount} pipes`;
         const svg = renderCutLineSvg({
           segments: pat.segments,
           stockLengthMm: stockLen,
@@ -2022,57 +2016,45 @@ class StrutHubApp {
           unit,
           showTapeMarks: this.showTapeMarks,
           interactive: true,
+          activeCutGroup: this.activeCutGroupFilter,
         });
 
-        return `<div class="cut-guide-row ${isAllDone ? 'row-done' : ''}">
-          <div class="cut-guide-hdr">
-            <div class="cut-guide-title">
-              <strong>Do this on ${countWord}</strong>
-              <span class="cut-guide-leftover">${leftoverTxt}</span>
-            </div>
-
-            <div class="pattern-counter" title="Track pipes cut">
-              <button type="button" class="counter-btn" data-pat-dec="${pat.patternNumber}" ${doneCount <= 0 ? 'disabled' : ''} aria-label="Decrease cut count">−</button>
-              <span class="counter-val">${doneCount} / ${pat.repeatCount}</span>
-              <button type="button" class="counter-btn" data-pat-inc="${pat.patternNumber}" ${doneCount >= pat.repeatCount ? 'disabled' : ''} aria-label="Mark one pipe cut">+</button>
-            </div>
-          </div>
-
+        return `<div class="cut-guide-row">
+          <div class="cut-qty" title="Repeat this cut layout on ${pipeWordRow}">× ${pat.repeatCount}</div>
           <div class="cut-line-svg-wrap">${svg}</div>
         </div>`;
       })
       .join('');
 
-    // Clicking any cut segment on the dimension line highlights that length on the 3D frame
+    // Clicking any cut segment on the dimension line highlights that length on the 3D frame & all lines
     stockList.querySelectorAll<SVGElement>('.cut-line-seg').forEach((seg) => {
       seg.addEventListener('click', () => {
         const grp = seg.getAttribute('data-cut-group');
         if (grp) this.toggleCutGroupHighlight(grp);
       });
     });
-    stockList.querySelectorAll<HTMLButtonElement>('[data-pat-inc]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pNum = parseInt(btn.dataset.patInc!, 10);
-        const pat = patterns.find((x) => x.patternNumber === pNum);
-        const nextPipe = pat?.pipes.find((p) => !this.completedPipeIndices.has(p.pipeIndex));
-        if (nextPipe) {
-          this.completedPipeIndices.add(nextPipe.pipeIndex);
-          this.renderCutListAndStock();
-        }
+
+    // Clickable color key strip beneath the cut lines
+    const colorKey = document.getElementById('cut-color-key');
+    if (colorKey) {
+      colorKey.innerHTML = frame.cut_groups
+        .map((g) => {
+          const pal = getGroupPalette(g.group_id);
+          const isActive = this.activeCutGroupFilter === g.group_id;
+          return `<button type="button" class="cut-key-chip ${isActive ? 'active' : ''}" data-key-grp="${g.group_id}">
+            <span class="cut-key-dot" style="background:${pal.stroke};"></span>
+            <span>${formatLength(g.nominal_length_mm, unit)}</span>
+            <span class="cut-key-count">× ${g.count}</span>
+          </button>`;
+        })
+        .join('');
+
+      colorKey.querySelectorAll<HTMLButtonElement>('[data-key-grp]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.toggleCutGroupHighlight(btn.dataset.keyGrp!);
+        });
       });
-    });
-    stockList.querySelectorAll<HTMLButtonElement>('[data-pat-dec]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pNum = parseInt(btn.dataset.patDec!, 10);
-        const pat = patterns.find((x) => x.patternNumber === pNum);
-        const donePipes = pat?.pipes.filter((p) => this.completedPipeIndices.has(p.pipeIndex)) ?? [];
-        const lastDone = donePipes[donePipes.length - 1];
-        if (lastDone) {
-          this.completedPipeIndices.delete(lastDone.pipeIndex);
-          this.renderCutListAndStock();
-        }
-      });
-    });
+    }
 
     // 3. All Pieces tab: Length-First Summary Cards
     document.getElementById('groups-meta')!.textContent =
