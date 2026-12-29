@@ -26,6 +26,7 @@ import {
   downloadStl,
   openPrintableGuide,
   triggerDownload,
+  type PrintableConnectorCard,
 } from './export/exporters';
 import {
   buildShopCutPatterns,
@@ -36,10 +37,17 @@ import {
   renderCutLineSvg,
   type UnitMode,
 } from './export/cutDrawings';
+import { estimateBuildPrintMetrics } from './export/printMetrics';
+import { clearSession, loadSession, saveSession } from './persistence';
 
 type WorkspaceMode = 'design' | 'edit' | 'export';
 type SheetTab = 'stock' | 'connectors' | 'cutlist' | 'downloads';
 type ConnectorGalleryMode = 'grouped' | 'all';
+
+interface EditSnapshot {
+  vertices: number[];
+  edges: [number, number][];
+}
 
 class StrutHubApp {
   private pool!: WasmWorkerPool;
@@ -52,6 +60,7 @@ class StrutHubApp {
   private whisperDismissed = false;
   private cutUnit: UnitMode = 'mm';
   private showTapeMarks = true;
+  private currentScaleRef: ScaleRefKind = 'human';
   private completedEdgeIds = new Set<string>();
   private activeCutGroupFilter: string | null = null;
   private activeSheetTab: SheetTab = 'stock';
@@ -62,6 +71,8 @@ class StrutHubApp {
   private openStlModalFn: (() => void) | null = null;
 
   private rawFileBytes: Uint8Array | null = null;
+  private currentModelKind: 'sample' | 'upload' = 'sample';
+  private currentSampleId = 'geodesic_dome';
   private currentModelName = 'geodesic_dome.stl';
   private prepParams: MeshPrepParams = { ...DEFAULT_PREP_PARAMS };
   private frameParams: FrameParams = { ...DEFAULT_FRAME_PARAMS };
@@ -79,9 +90,11 @@ class StrutHubApp {
 
   private solveTimer: number | null = null;
   private prepTimer: number | null = null;
+  private saveTimer: number | null = null;
+  private restoringSession = false;
   private assemblyStep: number | null = null;
   private playTimer: number | null = null;
-  private undoRemovedStack: number[][] = [];
+  private undoEditStack: EditSnapshot[] = [];
 
   constructor() {
     this.renderShell();
@@ -93,7 +106,10 @@ class StrutHubApp {
   private async boot(): Promise<void> {
     try {
       this.pool = new WasmWorkerPool();
-      await this.loadSample('geodesic_dome');
+      const restored = await this.tryRestoreSession();
+      if (!restored) {
+        await this.loadSample('geodesic_dome', false);
+      }
       this.registerServiceWorker();
     } catch (err) {
       this.renderErrorBanner(`Failed to start geometry engine: ${String(err)}`);
@@ -168,24 +184,16 @@ class StrutHubApp {
             <div class="export-popover" id="export-popover" role="menu">
               <button type="button" class="export-menu-item" id="menu-export-zip" role="menuitem">
                 <strong>Download Project (.ZIP)</strong>
-                <span>All labeled hub STLs, 3MF plates &amp; cut list</span>
+                <span>All connector STLs, print plates &amp; cut list</span>
               </button>
-              <button type="button" class="export-menu-item" id="menu-export-3mf" role="menuitem">
-                <strong>3D-Print Plates (.3MF)</strong>
-                <span>Auto-arranged onto your printer bed</span>
-              </button>
-              <button type="button" class="export-menu-item" id="menu-export-csv" role="menuitem">
-                <strong>Cut List (.CSV)</strong>
-                <span>Spreadsheet of pipe lengths &amp; joints</span>
+              <button type="button" class="export-menu-item" id="menu-print-guide" role="menuitem">
+                <strong>Print Cut Sheet</strong>
+                <span>Pipe cutting lines, connectors &amp; assembly order</span>
               </button>
               <div class="export-menu-sep"></div>
-              <button type="button" class="export-menu-item" id="menu-print-guide" role="menuitem">
-                <strong>Printable Workshop Guide</strong>
-                <span>Print-friendly cut list &amp; pipe diagram</span>
-              </button>
-              <button type="button" class="export-menu-item" id="menu-fit-gauge" role="menuitem">
-                <strong>5-Size Fit Test Strip</strong>
-                <span>Quick test print to dial in pipe fit</span>
+              <button type="button" class="export-menu-item" id="menu-open-export-tab" role="menuitem">
+                <strong>All Export Options →</strong>
+                <span>3MF plates, CSV spreadsheet &amp; fit test strip</span>
               </button>
             </div>
           </div>
@@ -216,18 +224,24 @@ class StrutHubApp {
               <select id="sample-select" class="input-select" aria-label="Sample 3D Models">
                 ${sampleOptions}
               </select>
+              <div class="model-reset-row hidden" id="model-reset-row">
+                <span id="autosave-status">Saved locally</span>
+                <button type="button" class="guide-link" id="btn-reset-project">Reset Project</button>
+              </div>
             </div>
 
             <div class="panel-block">
               <div class="field">
                 <div class="field-row">
                   <label for="in-target-size" class="label-with-help">
-                    Finished Size
-                    ${helpDot('Sets the largest outer dimension of your built frame in millimeters. All pipe cut lengths scale automatically.')}
+                    <span id="lbl-target-size">Finished Size (mm)</span>
+                    ${helpDot('Sets the largest outer dimension of your built frame. All pipe cut lengths scale automatically.')}
                   </label>
-                  <span class="field-val" id="val-target-size">2200 mm</span>
                 </div>
-                <input id="in-target-size" type="range" min="250" max="4500" step="25" value="2200" />
+                <div class="size-input-row">
+                  <input id="in-target-size" type="range" min="250" max="4500" step="25" value="2200" />
+                  <input id="in-target-size-num" class="input-num" type="number" step="25" min="150" max="10000" value="2200" aria-label="Finished size" />
+                </div>
               </div>
 
               <div class="field">
@@ -276,25 +290,25 @@ class StrutHubApp {
               </div>
               <div class="field">
                 <div class="field-row">
-                  <label for="in-edit-size">Finished Size (mm)</label>
+                  <label for="in-edit-size" id="lbl-edit-size">Finished Size (mm)</label>
                 </div>
                 <div class="size-input-row">
                   <input id="in-edit-size" type="range" min="250" max="4500" step="25" value="2200" />
-                  <input id="in-edit-size-num" class="input-num" type="number" step="25" min="150" max="10000" value="2200" aria-label="Finished size in millimeters" />
+                  <input id="in-edit-size-num" class="input-num" type="number" step="25" min="150" max="10000" value="2200" aria-label="Finished size" />
                 </div>
               </div>
             </div>
 
             <div class="panel-block">
               <div class="block-head">
-                <h2 class="block-title">Remove Hubs</h2>
+                <h2 class="block-title">Remove Hubs &amp; Pipes</h2>
                 <span class="block-meta" id="edit-mesh-meta">—</span>
               </div>
               <div class="hint-note">
-                Click any hub on the 3D frame to remove it and carve doorways or openings. Click red markers to restore removed hubs.
+                Click any <strong>hub</strong> or <strong>single pipe</strong> on the 3D frame to carve doorways or openings. Click red ghosts to restore.
               </div>
               <div class="edit-status-row">
-                <span>Removed hubs</span>
+                <span>Removed</span>
                 <strong class="mono" id="edit-removed-count">0</strong>
               </div>
               <div class="edit-btn-row">
@@ -574,8 +588,8 @@ class StrutHubApp {
           <div class="sheet-pane active" id="sheet-stock">
             <div class="stock-controls-row">
               <div class="stock-left-controls">
-                <div style="width:124px;">
-                  <div class="field-row"><label for="in-stock">Pipe Length (mm)</label></div>
+                <div style="width:128px;">
+                  <div class="field-row"><label for="in-stock" id="lbl-stock">Pipe Length (mm)</label></div>
                   <input id="in-stock" class="input-num" type="number" step="50" min="300" max="6000" value="3048" />
                 </div>
                 <div class="stock-quick-pills">
@@ -833,13 +847,20 @@ class StrutHubApp {
         }
       },
       onSelectEdge: (idx) => {
-        if (!this.editMode) {
+        if (this.editMode) {
+          this.removeEdgeByIndex(idx);
+        } else {
           this.selectEdge(idx);
         }
       },
       onRestoreVertex: (rawVertexIdx) => {
         if (this.editMode) {
           this.restoreVertex(rawVertexIdx);
+        }
+      },
+      onRestoreEdge: (edgePair) => {
+        if (this.editMode) {
+          this.restoreEdge(edgePair);
         }
       },
     });
@@ -920,6 +941,7 @@ class StrutHubApp {
     document.getElementById('app')!.classList.toggle('expert-mode', enabled);
     // Re-render hub meta line so triangle/template detail appears or hides cleanly
     this.updateHubMetaDisplay();
+    this.scheduleAutoSave();
   }
 
   private bindEvents(): void {
@@ -973,28 +995,29 @@ class StrutHubApp {
     };
     const triggerGuide = () => {
       if (!this.frame) return;
-      openPrintableGuide(this.currentModelName, this.frame, this.frameParams, this.cutUnit);
+      const { cards, metrics } = this.buildPrintableConnectorData();
+      openPrintableGuide(
+        this.currentModelName,
+        this.frame,
+        this.frameParams,
+        this.cutUnit,
+        cards,
+        { plateCount: metrics.plateCount, filamentGrams: metrics.filamentGrams },
+      );
     };
 
     document.getElementById('menu-export-zip')!.addEventListener('click', () => {
       closeExportMenu();
       void this.exportBatch('zip');
     });
-    document.getElementById('menu-export-3mf')!.addEventListener('click', () => {
-      closeExportMenu();
-      void this.exportBatch('3mf');
-    });
-    document.getElementById('menu-export-csv')!.addEventListener('click', () => {
-      closeExportMenu();
-      triggerCsv();
-    });
     document.getElementById('menu-print-guide')!.addEventListener('click', () => {
       closeExportMenu();
       triggerGuide();
     });
-    document.getElementById('menu-fit-gauge')!.addEventListener('click', () => {
+    document.getElementById('menu-open-export-tab')!.addEventListener('click', () => {
       closeExportMenu();
-      void this.previewFitGauge();
+      this.setWorkspaceMode('export');
+      this.setSheetTab('downloads');
     });
 
     // Cut & Export sheet sub-tabs, unit switcher (mm / in), and download buttons
@@ -1009,10 +1032,13 @@ class StrutHubApp {
         document.querySelectorAll<HTMLButtonElement>('#seg-cut-units .unit-btn').forEach((b) => {
           b.classList.toggle('active', b === btn);
         });
+        this.syncUnitInputs();
+        this.renderSummaryAndDiagnostics();
         this.renderCutListAndStock();
         if (this.activeSheetTab === 'connectors') {
           this.renderConnectorGallery();
         }
+        this.scheduleAutoSave();
       });
     });
     document.querySelectorAll<HTMLButtonElement>('#seg-conn-view .conn-view-btn').forEach((btn) => {
@@ -1033,6 +1059,7 @@ class StrutHubApp {
     togTape.addEventListener('change', () => {
       this.showTapeMarks = togTape.checked;
       this.renderCutListAndStock();
+      this.scheduleAutoSave();
     });
     document.getElementById('btn-top-blueprint')!.addEventListener('click', triggerGuide);
     document.getElementById('btn-sheet-zip')!.addEventListener('click', () => void this.exportBatch('zip'));
@@ -1047,9 +1074,13 @@ class StrutHubApp {
         const len = parseFloat(btn.dataset.stockPreset!);
         if (!Number.isFinite(len)) return;
         this.frameParams.stock_length_mm = len;
-        (document.getElementById('in-stock') as HTMLInputElement).value = String(len);
+        this.syncUnitInputs();
         this.scheduleSolve();
       });
+    });
+
+    document.getElementById('btn-reset-project')!.addEventListener('click', () => {
+      void this.resetProject();
     });
 
     // Single Upload button + global drag & drop
@@ -1057,12 +1088,14 @@ class StrutHubApp {
       this.dismissWhisper();
       const buf = await f.arrayBuffer();
       this.rawFileBytes = new Uint8Array(buf);
+      this.currentModelKind = 'upload';
       this.currentModelName = f.name;
       this.prepParams.target_triangles = 0;
       (document.getElementById('in-decimate') as HTMLInputElement).value = '100';
       document.getElementById('val-decimate')!.textContent = 'Full';
       this.clearExcludedVertices(false);
       await this.runPrepAndSolve(true);
+      this.scheduleAutoSave();
     };
 
     document.getElementById('btn-upload')!.addEventListener('click', () => {
@@ -1155,6 +1188,7 @@ class StrutHubApp {
     document.querySelectorAll<HTMLButtonElement>('[data-scale-ref]').forEach((opt) => {
       opt.addEventListener('click', () => {
         const kind = opt.dataset.scaleRef as ScaleRefKind;
+        this.currentScaleRef = kind;
         this.assemblyView.setScaleRef(kind);
         scaleLabel.textContent = scaleDisplayNames[kind];
         btnScaleMenu.classList.toggle('active', kind !== 'none');
@@ -1162,6 +1196,7 @@ class StrutHubApp {
           b.classList.toggle('active', b === opt);
         });
         closeScaleMenu();
+        this.scheduleAutoSave();
       });
     });
 
@@ -1261,26 +1296,38 @@ class StrutHubApp {
       this.schedulePrep();
     });
 
-    // Design & Edit Model controls: Size (synced two-way), Preset, Joint Style, Tube Shape
+    // Design & Edit Model controls: Size (synced two-way in mm or in), Preset, Joint Style, Tube Shape
     const inTarget = document.getElementById('in-target-size') as HTMLInputElement;
+    const inTargetNum = document.getElementById('in-target-size-num') as HTMLInputElement;
     const inEditSize = document.getElementById('in-edit-size') as HTMLInputElement;
     const inEditSizeNum = document.getElementById('in-edit-size-num') as HTMLInputElement;
-    const applyTargetSize = (raw: number, syncNumInput = true) => {
-      if (!Number.isFinite(raw)) return;
-      const clamped = Math.max(150, Math.min(10000, Math.round(raw)));
-      this.frameParams.target_size_mm = clamped;
-      const sliderVal = String(Math.max(250, Math.min(4500, clamped)));
+    const applyTargetSizeMm = (rawMm: number, skipEl?: HTMLInputElement) => {
+      if (!Number.isFinite(rawMm)) return;
+      const clampedMm = Math.max(150, Math.min(10000, Math.round(rawMm)));
+      this.frameParams.target_size_mm = clampedMm;
+      const sliderVal = String(Math.max(250, Math.min(4500, clampedMm)));
       inTarget.value = sliderVal;
       inEditSize.value = sliderVal;
-      if (syncNumInput) inEditSizeNum.value = String(clamped);
-      document.getElementById('val-target-size')!.textContent = `${clamped} mm`;
+      const displayVal =
+        this.cutUnit === 'in'
+          ? String(Math.round((clampedMm / 25.4) * 10) / 10)
+          : String(clampedMm);
+      if (skipEl !== inTargetNum) inTargetNum.value = displayVal;
+      if (skipEl !== inEditSizeNum) inEditSizeNum.value = displayVal;
       this.scheduleSolve();
     };
-    inTarget.addEventListener('input', () => applyTargetSize(parseFloat(inTarget.value)));
-    inEditSize.addEventListener('input', () => applyTargetSize(parseFloat(inEditSize.value)));
-    inEditSizeNum.addEventListener('input', () =>
-      applyTargetSize(parseFloat(inEditSizeNum.value), false),
-    );
+    inTarget.addEventListener('input', () => applyTargetSizeMm(parseFloat(inTarget.value)));
+    inEditSize.addEventListener('input', () => applyTargetSizeMm(parseFloat(inEditSize.value)));
+    inTargetNum.addEventListener('input', () => {
+      const v = parseFloat(inTargetNum.value);
+      if (!Number.isFinite(v)) return;
+      applyTargetSizeMm(this.cutUnit === 'in' ? v * 25.4 : v, inTargetNum);
+    });
+    inEditSizeNum.addEventListener('input', () => {
+      const v = parseFloat(inEditSizeNum.value);
+      if (!Number.isFinite(v)) return;
+      applyTargetSizeMm(this.cutUnit === 'in' ? v * 25.4 : v, inEditSizeNum);
+    });
 
     const inPreset = document.getElementById('in-preset') as HTMLSelectElement;
     inPreset.addEventListener('change', () => {
@@ -1332,7 +1379,9 @@ class StrutHubApp {
     inQuality.addEventListener('change', () => {
       this.frameParams.voxel_size_mm = parseFloat(inQuality.value) || 0.0;
       this.stlCache.clear();
+      this.thumbnailer.clearCache();
       void this.refreshConnectorPreview();
+      this.scheduleAutoSave();
     });
 
     const inClosing = document.getElementById('in-closing-sockets') as HTMLInputElement;
@@ -1368,10 +1417,18 @@ class StrutHubApp {
     bindNum('in-engage', 'engagement_depth_mm');
     bindNum('in-fillet', 'fillet_radius_mm');
     bindNum('in-fastener', 'fastener_hole_mm');
-    bindNum('in-stock', 'stock_length_mm');
     bindNum('in-kerf', 'saw_kerf_mm');
     bindNum('in-bed', 'printer_bed_mm');
     bindNum('in-grouptol', 'cut_group_tolerance_mm');
+
+    // Unit-aware Stock Pipe Length input (mm or inches)
+    const inStock = document.getElementById('in-stock') as HTMLInputElement;
+    inStock.addEventListener('input', () => {
+      const v = parseFloat(inStock.value);
+      if (!Number.isFinite(v) || v <= 0) return;
+      this.frameParams.stock_length_mm = Math.round(this.cutUnit === 'in' ? v * 25.4 : v);
+      this.scheduleSolve();
+    });
 
     const bindCheck = (id: string, key: keyof FrameParams) => {
       const el = document.getElementById(id) as HTMLInputElement;
@@ -1520,14 +1577,47 @@ class StrutHubApp {
     (document.getElementById('in-closing-sockets') as HTMLInputElement).disabled = isMale;
   }
 
-  private syncInputsFromParams(): void {
+  private syncUnitInputs(): void {
+    const isIn = this.cutUnit === 'in';
+    const unitTag = isIn ? 'in' : 'mm';
+
+    const lblTarget = document.getElementById('lbl-target-size');
+    const lblEdit = document.getElementById('lbl-edit-size');
+    const lblStock = document.getElementById('lbl-stock');
+    if (lblTarget) lblTarget.textContent = `Finished Size (${unitTag})`;
+    if (lblEdit) lblEdit.textContent = `Finished Size (${unitTag})`;
+    if (lblStock) lblStock.textContent = `Pipe Length (${unitTag})`;
+
     const sizeSliderVal = String(Math.max(250, Math.min(4500, this.frameParams.target_size_mm)));
     (document.getElementById('in-target-size') as HTMLInputElement).value = sizeSliderVal;
     (document.getElementById('in-edit-size') as HTMLInputElement).value = sizeSliderVal;
-    (document.getElementById('in-edit-size-num') as HTMLInputElement).value = String(
-      this.frameParams.target_size_mm,
-    );
-    document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
+
+    const sizeDisplay = isIn
+      ? String(Math.round((this.frameParams.target_size_mm / 25.4) * 10) / 10)
+      : String(Math.round(this.frameParams.target_size_mm));
+
+    for (const id of ['in-target-size-num', 'in-edit-size-num']) {
+      const el = document.getElementById(id) as HTMLInputElement | null;
+      if (!el) continue;
+      el.step = isIn ? '1' : '25';
+      el.min = isIn ? '6' : '150';
+      el.max = isIn ? '400' : '10000';
+      el.value = sizeDisplay;
+    }
+
+    const inStock = document.getElementById('in-stock') as HTMLInputElement | null;
+    if (inStock) {
+      inStock.step = isIn ? '1' : '50';
+      inStock.min = isIn ? '12' : '300';
+      inStock.max = isIn ? '240' : '6000';
+      inStock.value = isIn
+        ? String(Math.round((this.frameParams.stock_length_mm / 25.4) * 10) / 10)
+        : String(Math.round(this.frameParams.stock_length_mm));
+    }
+  }
+
+  private syncInputsFromParams(): void {
+    this.syncUnitInputs();
     (document.getElementById('in-od') as HTMLInputElement).value = String(this.frameParams.pipe_od_mm);
     (document.getElementById('in-id') as HTMLInputElement).value = String(this.frameParams.pipe_id_mm);
     (document.getElementById('in-clear') as HTMLInputElement).value = String(
@@ -1542,10 +1632,174 @@ class StrutHubApp {
     (document.getElementById('in-fillet') as HTMLInputElement).value = String(
       this.frameParams.fillet_radius_mm,
     );
-    (document.getElementById('in-stock') as HTMLInputElement).value = String(
-      this.frameParams.stock_length_mm,
+    (document.getElementById('in-fastener') as HTMLInputElement).value = String(
+      this.frameParams.fastener_hole_mm,
     );
+    (document.getElementById('in-kerf') as HTMLInputElement).value = String(
+      this.frameParams.saw_kerf_mm,
+    );
+    (document.getElementById('in-bed') as HTMLInputElement).value = String(
+      this.frameParams.printer_bed_mm,
+    );
+    (document.getElementById('in-grouptol') as HTMLInputElement).value = String(
+      this.frameParams.cut_group_tolerance_mm,
+    );
+    (document.getElementById('in-ribs') as HTMLSelectElement).value = String(
+      this.frameParams.crush_rib_count,
+    );
+    const inRibH = document.getElementById('in-rib-h') as HTMLInputElement;
+    inRibH.value = String(this.frameParams.crush_rib_height_mm);
+    inRibH.disabled = this.frameParams.crush_rib_count === 0;
+    (document.getElementById('in-closing-sockets') as HTMLInputElement).checked =
+      this.frameParams.enable_closing_sockets;
+    (document.getElementById('in-merge-bridges') as HTMLInputElement).checked =
+      this.frameParams.merge_short_edges;
+    (document.getElementById('in-template-mode') as HTMLInputElement).checked =
+      this.frameParams.template_mode;
+    (document.getElementById('in-labels') as HTMLInputElement).checked =
+      this.frameParams.enable_labels;
+    (document.getElementById('in-b1ring') as HTMLInputElement).checked =
+      this.frameParams.enable_branch1_ring;
+    (document.getElementById('in-flatbase') as HTMLInputElement).checked =
+      this.frameParams.enable_flat_base;
     this.syncProfileLabels();
+  }
+
+  private scheduleAutoSave(): void {
+    if (this.restoringSession) return;
+    if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      const resetRow = document.getElementById('model-reset-row');
+      if (resetRow) resetRow.classList.remove('hidden');
+      void saveSession({
+        version: 1,
+        savedAt: Date.now(),
+        modelKind: this.currentModelKind,
+        sampleId: this.currentSampleId,
+        modelName: this.currentModelName,
+        uploadedBytes: this.currentModelKind === 'upload' && this.rawFileBytes ? this.rawFileBytes : undefined,
+        prepParams: { ...this.prepParams },
+        frameParams: {
+          ...this.frameParams,
+          excluded_vertices: [...this.frameParams.excluded_vertices],
+          excluded_edges: this.frameParams.excluded_edges.map(([a, b]) => [a, b] as [number, number]),
+          closing_edge_indices: [...this.frameParams.closing_edge_indices],
+        },
+        cutUnit: this.cutUnit,
+        showTapeMarks: this.showTapeMarks,
+        expertMode: this.expertMode,
+        scaleRefKind: this.currentScaleRef,
+      });
+    }, 350);
+  }
+
+  private async tryRestoreSession(): Promise<boolean> {
+    const saved = await loadSession();
+    if (!saved) return false;
+    this.restoringSession = true;
+    try {
+      this.prepParams = { ...DEFAULT_PREP_PARAMS, ...saved.prepParams };
+      this.frameParams = {
+        ...DEFAULT_FRAME_PARAMS,
+        ...saved.frameParams,
+        excluded_vertices: Array.isArray(saved.frameParams?.excluded_vertices)
+          ? saved.frameParams.excluded_vertices
+          : [],
+        excluded_edges: Array.isArray(saved.frameParams?.excluded_edges)
+          ? saved.frameParams.excluded_edges
+          : [],
+      };
+      this.cutUnit = saved.cutUnit === 'in' ? 'in' : 'mm';
+      this.showTapeMarks = saved.showTapeMarks ?? true;
+      this.currentScaleRef = saved.scaleRefKind ?? 'human';
+      this.currentModelKind = saved.modelKind === 'upload' && saved.uploadedBytes ? 'upload' : 'sample';
+      this.currentSampleId = saved.sampleId || 'geodesic_dome';
+      this.currentModelName = saved.modelName || `${this.currentSampleId}.stl`;
+
+      // Sync UI chrome to restored preferences
+      document.querySelectorAll<HTMLButtonElement>('#seg-cut-units .unit-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.unit === this.cutUnit);
+      });
+      (document.getElementById('tog-tape-marks') as HTMLInputElement).checked = this.showTapeMarks;
+      (document.getElementById('tog-expert') as HTMLInputElement).checked = Boolean(saved.expertMode);
+      this.setExpertMode(Boolean(saved.expertMode));
+
+      const scaleDisplayNames: Record<ScaleRefKind, string> = {
+        none: 'Scale',
+        human: 'Scale: Human',
+        chair: 'Scale: Chair',
+        desk: 'Scale: Desk',
+        can: 'Scale: Can',
+      };
+      this.assemblyView.setScaleRef(this.currentScaleRef);
+      document.getElementById('scale-menu-label')!.textContent = scaleDisplayNames[this.currentScaleRef];
+      document.getElementById('btn-scale-menu')!.classList.toggle('active', this.currentScaleRef !== 'none');
+      document.querySelectorAll<HTMLButtonElement>('[data-scale-ref]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.scaleRef === this.currentScaleRef);
+      });
+
+      (document.getElementById('sample-select') as HTMLSelectElement).value = this.currentSampleId;
+      (document.getElementById('in-coplanar') as HTMLInputElement).value = String(
+        this.prepParams.coplanar_angle_deg,
+      );
+      document.getElementById('val-coplanar')!.textContent =
+        `${this.prepParams.coplanar_angle_deg.toFixed(1)}°`;
+      (document.getElementById('in-short-edge') as HTMLInputElement).value = String(
+        this.prepParams.min_edge_ratio * 100,
+      );
+      document.getElementById('val-short-edge')!.textContent =
+        this.prepParams.min_edge_ratio <= 0
+          ? 'Off'
+          : `${(this.prepParams.min_edge_ratio * 100).toFixed(1)}%`;
+
+      this.syncInputsFromParams();
+
+      if (this.currentModelKind === 'upload' && saved.uploadedBytes) {
+        this.rawFileBytes = new Uint8Array(saved.uploadedBytes);
+      } else {
+        this.rawFileBytes = await this.pool.getSampleStl(this.currentSampleId);
+      }
+
+      this.dismissWhisper();
+      document.getElementById('model-reset-row')?.classList.remove('hidden');
+      await this.runPrepAndSolve(true, false);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.restoringSession = false;
+    }
+  }
+
+  private async resetProject(): Promise<void> {
+    await clearSession();
+    this.restoringSession = true;
+    try {
+      this.prepParams = { ...DEFAULT_PREP_PARAMS };
+      this.frameParams = { ...DEFAULT_FRAME_PARAMS, excluded_vertices: [], excluded_edges: [] };
+      this.cutUnit = 'mm';
+      this.showTapeMarks = true;
+      this.currentScaleRef = 'human';
+      this.undoEditStack = [];
+
+      document.querySelectorAll<HTMLButtonElement>('#seg-cut-units .unit-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.unit === 'mm');
+      });
+      (document.getElementById('tog-tape-marks') as HTMLInputElement).checked = true;
+      (document.getElementById('in-preset') as HTMLSelectElement).value = TUBE_PRESETS[0].id;
+      (document.getElementById('sample-select') as HTMLSelectElement).value = 'geodesic_dome';
+      this.assemblyView.setScaleRef('human');
+      document.getElementById('scale-menu-label')!.textContent = 'Scale: Human';
+      document.getElementById('btn-scale-menu')!.classList.add('active');
+      document.querySelectorAll<HTMLButtonElement>('[data-scale-ref]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.scaleRef === 'human');
+      });
+      document.getElementById('model-reset-row')?.classList.add('hidden');
+      await this.loadSample('geodesic_dome', false);
+    } finally {
+      this.restoringSession = false;
+    }
   }
 
   private setAssemblyStep(step: number | null): void {
@@ -1565,7 +1819,7 @@ class StrutHubApp {
     const st = this.frame.assembly_steps[step - 1];
     const edge = st ? this.frame.edges[st.edge_index] : null;
     if (edge) {
-      info.textContent = `${step}/${max} · ${edge.from_connector_id}–${edge.to_connector_id} (${edge.cut_length_mm.toFixed(0)} mm)`;
+      info.textContent = `${step}/${max} · ${edge.from_connector_id}–${edge.to_connector_id} (${formatLength(edge.cut_length_mm, this.cutUnit)})`;
     }
   }
 
@@ -1615,13 +1869,37 @@ class StrutHubApp {
     this.syncEditModeUi();
   }
 
+  private snapshotEdits(): EditSnapshot {
+    return {
+      vertices: [...this.frameParams.excluded_vertices],
+      edges: this.frameParams.excluded_edges.map(([a, b]) => [a, b] as [number, number]),
+    };
+  }
+
   private syncEditModeUi(): void {
-    const count = this.frameParams.excluded_vertices.length;
-    document.getElementById('edit-removed-count')!.textContent = String(count);
-    document.getElementById('edit-tab-dot')!.classList.toggle('visible', count > 0);
+    const vCount = this.frameParams.excluded_vertices.length;
+    const eCount = this.frameParams.excluded_edges.length;
+    const total = vCount + eCount;
+    const parts: string[] = [];
+    if (vCount > 0) parts.push(`${vCount} ${vCount === 1 ? 'hub' : 'hubs'}`);
+    if (eCount > 0) parts.push(`${eCount} ${eCount === 1 ? 'pipe' : 'pipes'}`);
+    document.getElementById('edit-removed-count')!.textContent = total === 0 ? '0' : parts.join(', ');
+    document.getElementById('edit-tab-dot')!.classList.toggle('visible', total > 0);
     (document.getElementById('btn-edit-undo') as HTMLButtonElement).disabled =
-      this.undoRemovedStack.length === 0;
-    (document.getElementById('btn-edit-restore-all') as HTMLButtonElement).disabled = count === 0;
+      this.undoEditStack.length === 0;
+    (document.getElementById('btn-edit-restore-all') as HTMLButtonElement).disabled = total === 0;
+  }
+
+  private countSurvivingEdges(exclVerts: Set<number>, exclEdges: [number, number][]): number {
+    if (!this.graph) return 0;
+    const edgeSet = new Set(exclEdges.map(([a, b]) => (a < b ? `${a}:${b}` : `${b}:${a}`)));
+    let count = 0;
+    for (const [u, v] of this.graph.edges) {
+      if (exclVerts.has(u) || exclVerts.has(v)) continue;
+      if (edgeSet.has(u < v ? `${u}:${v}` : `${v}:${u}`)) continue;
+      count++;
+    }
+    return count;
   }
 
   private removeConnectorByIndex(connIdx: number): void {
@@ -1633,21 +1911,60 @@ class StrutHubApp {
     for (const vi of conn.source_vertex_indices) {
       candidate.add(vi);
     }
-    const remainingEdges = this.graph.edges.filter(([u, v]) => !candidate.has(u) && !candidate.has(v));
-    if (remainingEdges.length === 0) {
+    if (this.countSurvivingEdges(candidate, this.frameParams.excluded_edges) === 0) {
       this.renderErrorBanner('At least one pipe must remain in the frame.');
       return;
     }
 
-    this.undoRemovedStack.push([...this.frameParams.excluded_vertices]);
+    this.undoEditStack.push(this.snapshotEdits());
     this.frameParams.excluded_vertices = Array.from(candidate);
+    this.syncEditModeUi();
+    void this.runSolveOnly(false);
+  }
+
+  private removeEdgeByIndex(edgeIdx: number): void {
+    if (!this.frame || !this.graph) return;
+    const edge = this.frame.edges[edgeIdx];
+    if (!edge) return;
+    const fromConn = this.frame.connectors[edge.from_connector_idx];
+    const toConn = this.frame.connectors[edge.to_connector_idx];
+    if (!fromConn || !toConn) return;
+
+    const fromSet = new Set(fromConn.source_vertex_indices);
+    const toSet = new Set(toConn.source_vertex_indices);
+    const matchedRaw: [number, number][] = [];
+    for (const [u, v] of this.graph.edges) {
+      if ((fromSet.has(u) && toSet.has(v)) || (fromSet.has(v) && toSet.has(u))) {
+        matchedRaw.push(u < v ? [u, v] : [v, u]);
+      }
+    }
+    if (matchedRaw.length === 0) return;
+
+    const nextEdges: [number, number][] = [...this.frameParams.excluded_edges];
+    const existingKeys = new Set(nextEdges.map(([a, b]) => `${a}:${b}`));
+    for (const [a, b] of matchedRaw) {
+      const k = `${a}:${b}`;
+      if (!existingKeys.has(k)) {
+        existingKeys.add(k);
+        nextEdges.push([a, b]);
+      }
+    }
+
+    const exclVerts = new Set(this.frameParams.excluded_vertices);
+    if (this.countSurvivingEdges(exclVerts, nextEdges) === 0) {
+      this.renderErrorBanner('At least one pipe must remain in the frame.');
+      return;
+    }
+
+    this.undoEditStack.push(this.snapshotEdits());
+    this.frameParams.excluded_edges = nextEdges;
     this.syncEditModeUi();
     void this.runSolveOnly(false);
   }
 
   private restoreVertex(rawVertexIdx: number): void {
     if (!this.frameParams.excluded_vertices.includes(rawVertexIdx)) return;
-    this.undoRemovedStack.push([...this.frameParams.excluded_vertices]);
+    this.undoEditStack.push(this.snapshotEdits());
     this.frameParams.excluded_vertices = this.frameParams.excluded_vertices.filter(
       (v) => v !== rawVertexIdx,
     );
@@ -1655,29 +1972,55 @@ class StrutHubApp {
     void this.runSolveOnly(false);
   }
 
+  private restoreEdge(edgePair: [number, number]): void {
+    const targetKey =
+      edgePair[0] < edgePair[1] ? `${edgePair[0]}:${edgePair[1]}` : `${edgePair[1]}:${edgePair[0]}`;
+    const hasIt = this.frameParams.excluded_edges.some(([a, b]) => {
+      const k = a < b ? `${a}:${b}` : `${b}:${a}`;
+      return k === targetKey;
+    });
+    if (!hasIt) return;
+
+    this.undoEditStack.push(this.snapshotEdits());
+    this.frameParams.excluded_edges = this.frameParams.excluded_edges.filter(([a, b]) => {
+      const k = a < b ? `${a}:${b}` : `${b}:${a}`;
+      return k !== targetKey;
+    });
+    this.syncEditModeUi();
+    void this.runSolveOnly(false);
+  }
+
   private undoLastRemoval(): void {
-    const prev = this.undoRemovedStack.pop();
+    const prev = this.undoEditStack.pop();
     if (!prev) return;
-    this.frameParams.excluded_vertices = prev;
+    this.frameParams.excluded_vertices = prev.vertices;
+    this.frameParams.excluded_edges = prev.edges;
     this.syncEditModeUi();
     void this.runSolveOnly(false);
   }
 
   private clearExcludedVertices(reSolve: boolean): void {
-    if (this.frameParams.excluded_vertices.length === 0 && this.undoRemovedStack.length === 0) {
+    if (
+      this.frameParams.excluded_vertices.length === 0 &&
+      this.frameParams.excluded_edges.length === 0 &&
+      this.undoEditStack.length === 0
+    ) {
       return;
     }
     this.frameParams.excluded_vertices = [];
-    this.undoRemovedStack = [];
+    this.frameParams.excluded_edges = [];
+    this.undoEditStack = [];
     this.syncEditModeUi();
     if (reSolve) {
       void this.runSolveOnly(false);
     }
   }
 
-  private async loadSample(sampleId: string): Promise<void> {
+  private async loadSample(sampleId: string, persist = true): Promise<void> {
     this.stopAssemblyPlayback();
     this.clearExcludedVertices(false);
+    this.currentModelKind = 'sample';
+    this.currentSampleId = sampleId;
     const meta = SAMPLE_MODELS.find((s) => s.id === sampleId);
     if (meta) {
       this.frameParams.target_size_mm = meta.targetSizeMm;
@@ -1698,6 +2041,9 @@ class StrutHubApp {
       this.rawFileBytes = bytes;
       this.currentModelName = `${sampleId}.stl`;
       await this.runPrepAndSolve(true);
+      if (persist) {
+        this.scheduleAutoSave();
+      }
     } catch (err) {
       this.renderErrorBanner(String(err));
       console.error('loadSample failed:', err);
@@ -1714,10 +2060,12 @@ class StrutHubApp {
     this.solveTimer = window.setTimeout(() => void this.runSolveOnly(false), 90);
   }
 
-  private async runPrepAndSolve(refitCamera: boolean): Promise<void> {
+  private async runPrepAndSolve(refitCamera: boolean, clearEdits = true): Promise<void> {
     if (!this.rawFileBytes) return;
     try {
-      this.clearExcludedVertices(false);
+      if (clearEdits) {
+        this.clearExcludedVertices(false);
+      }
       this.graph = await this.pool.analyzeMesh(
         this.rawFileBytes,
         this.currentModelName,
@@ -1787,6 +2135,9 @@ class StrutHubApp {
       }
       this.selectConnector(this.selectedConnectorIdx);
       this.syncEditModeUi();
+      if (!refitCamera) {
+        this.scheduleAutoSave();
+      }
     } catch (err) {
       this.renderErrorBanner(String(err));
     }
@@ -1806,7 +2157,10 @@ class StrutHubApp {
     if (!this.frame) return;
     const s = this.frame.summary;
     const [dx, dy, dz] = s.physical_size_mm;
-    const dimText = `${(dx / 1000).toFixed(1)}×${(dy / 1000).toFixed(1)}×${(dz / 1000).toFixed(1)} m`;
+    const dimText =
+      this.cutUnit === 'in'
+        ? `${(dx / 25.4).toFixed(0)}"×${(dy / 25.4).toFixed(0)}"×${(dz / 25.4).toFixed(0)}"`
+        : `${(dx / 1000).toFixed(1)}×${(dy / 1000).toFixed(1)}×${(dz / 1000).toFixed(1)} m`;
     document.getElementById('phys-dim-meta')!.textContent = dimText;
     const editDim = document.getElementById('edit-dim-meta');
     if (editDim) editDim.textContent = dimText;
@@ -2268,6 +2622,111 @@ class StrutHubApp {
     btn.textContent = allReady ? 'All STLs Ready ✓' : 'Render Print STLs';
   }
 
+  private hasMirrorTwinGroup(g: SolvedFrame['template_groups'][number]): boolean {
+    if (!this.frame || g.chirality === 'achiral') return false;
+    const opp = g.chirality === 'L' ? 'R' : 'L';
+    return this.frame.template_groups.some((other) => other.degree === g.degree && other.chirality === opp);
+  }
+
+  private computeCurrentPrintMetrics() {
+    if (!this.frame) {
+      return {
+        plateCount: 0,
+        filamentGrams: 0,
+        oversizedConnectorIndices: new Set<number>(),
+        bedMm: Math.max(120, this.frameParams.printer_bed_mm),
+        exactStlCoverage: 0,
+      };
+    }
+    return estimateBuildPrintMetrics(
+      this.frame,
+      this.frameParams,
+      this.stlCache,
+      (c) => this.cacheKeyFor(c),
+      (key) => this.thumbnailer.getCachedStlThumbnail(key)?.sizeMm,
+    );
+  }
+
+  private updateConnectorGalleryFooter(): void {
+    if (!this.frame) return;
+    const frame = this.frame;
+    const metrics = this.computeCurrentPrintMetrics();
+    const foot = document.getElementById('conn-gallery-foot');
+    if (!foot) return;
+
+    const shapesWord = frame.template_groups.length === 1 ? 'shape' : 'shapes';
+    const plateWord = metrics.plateCount === 1 ? 'plate' : 'plates';
+    const approxPrefix = metrics.exactStlCoverage >= 0.99 ? '' : '~';
+    const warnSuffix =
+      metrics.oversizedConnectorIndices.size > 0
+        ? ` · ${metrics.oversizedConnectorIndices.size} exceed ${metrics.bedMm} mm bed`
+        : '';
+
+    foot.textContent = `${frame.connectors.length} connectors · ${frame.template_groups.length} ${shapesWord} · ${approxPrefix}${metrics.filamentGrams} g PLA · ${metrics.plateCount} ${plateWord} (${metrics.bedMm} mm bed)${warnSuffix}`;
+    foot.style.color = metrics.oversizedConnectorIndices.size > 0 ? '#a12020' : '';
+  }
+
+  private buildPrintableConnectorData(): {
+    cards: PrintableConnectorCard[];
+    metrics: ReturnType<StrutHubApp['computeCurrentPrintMetrics']>;
+  } {
+    if (!this.frame) {
+      return { cards: [], metrics: this.computeCurrentPrintMetrics() };
+    }
+    const frame = this.frame;
+    const unit = this.cutUnit;
+    const geomTag = `${this.frameParams.joint_style}:${this.frameParams.tube_profile}:${this.frameParams.pipe_od_mm}:${this.frameParams.pipe_id_mm}:${this.frameParams.wall_thickness_mm}:${this.frameParams.fit_clearance_mm}:${this.frameParams.engagement_depth_mm}:${this.frameParams.target_size_mm}`;
+
+    const sortedGroups = [...frame.template_groups].sort(
+      (a, b) => b.count - a.count || b.degree - a.degree,
+    );
+
+    const cards: PrintableConnectorCard[] = sortedGroups.map((g) => {
+      const canon = frame.connectors[g.canonical_connector_idx];
+      const cacheKey = this.cacheKeyFor(canon);
+      const stlBytes = this.stlCache.get(cacheKey);
+      let imgSrc = '';
+      let sizeText =
+        unit === 'in'
+          ? `~${formatLength(canon.approx_span_mm, 'in')}`
+          : `~${Math.round(canon.approx_span_mm)} mm`;
+
+      if (stlBytes) {
+        const rendered = this.thumbnailer.renderStlThumbnail(stlBytes, cacheKey);
+        imgSrc = rendered.dataUrl;
+        const maxPlan = Math.max(rendered.sizeMm[0], rendered.sizeMm[1]);
+        const h = rendered.sizeMm[2];
+        sizeText =
+          unit === 'in'
+            ? `${formatLength(maxPlan, 'in')}×${formatLength(h, 'in')}`
+            : `${Math.round(maxPlan)}×${Math.round(h)} mm`;
+      } else {
+        imgSrc = this.thumbnailer.renderPreviewThumbnail(
+          canon,
+          this.frameParams,
+          `prev:${canon.id}:${geomTag}`,
+        );
+      }
+
+      const previewIds = g.member_ids.slice(0, 3).join(', ');
+      const extraCnt = g.member_ids.length - 3;
+      const memberSummary = extraCnt > 0 ? `${previewIds} +${extraCnt}` : previewIds;
+
+      return {
+        count: g.count,
+        degree: g.degree,
+        chirality: g.chirality,
+        hasMirrorTwin: this.hasMirrorTwinGroup(g),
+        sizeText,
+        memberSummary,
+        imgSrc,
+      };
+    });
+
+    const metrics = this.computeCurrentPrintMetrics();
+    return { cards, metrics };
+  }
+
   private renderConnectorGallery(): void {
     if (!this.frame) return;
     const frame = this.frame;
@@ -2290,6 +2749,16 @@ class StrutHubApp {
     }
 
     const geomTag = `${this.frameParams.joint_style}:${this.frameParams.tube_profile}:${this.frameParams.pipe_od_mm}:${this.frameParams.pipe_id_mm}:${this.frameParams.wall_thickness_mm}:${this.frameParams.fit_clearance_mm}:${this.frameParams.engagement_depth_mm}:${this.frameParams.target_size_mm}`;
+
+    // Pre-populate STL thumbnail sizes for any cached STLs so bed-overflow checks use exact dimensions
+    for (const c of frame.connectors) {
+      const k = this.cacheKeyFor(c);
+      const stlBytes = this.stlCache.get(k);
+      if (stlBytes && !this.thumbnailer.getCachedStlThumbnail(k)) {
+        this.thumbnailer.renderStlThumbnail(stlBytes, k);
+      }
+    }
+    const metrics = this.computeCurrentPrintMetrics();
 
     const formatSpan = (conn: ConnectorSpec, stlSize?: [number, number, number]): string => {
       if (stlSize) {
@@ -2331,19 +2800,27 @@ class StrutHubApp {
 
           const cardKey = `grp:${g.template_id}`;
           const isActive = this.activeConnectorHighlightKey === cardKey;
+          const isOversized = g.member_ids.some((id) => {
+            const idx = idToIdx.get(id);
+            return idx !== undefined && metrics.oversizedConnectorIndices.has(idx);
+          });
+          const mirrorTag = this.hasMirrorTwinGroup(g)
+            ? `<span class="conn-chiral-tag" title="Mirror-image shape (${g.chirality === 'L' ? 'Left' : 'Right'}-hand)">${g.chirality}</span>`
+            : '';
           const previewIds = g.member_ids.slice(0, 3).join(', ');
           const extraCnt = g.member_ids.length - 3;
           const membersLabel = extraCnt > 0 ? `${previewIds} +${extraCnt}` : previewIds;
 
-          return `<div class="conn-card ${isActive ? 'active' : ''}" data-card-key="${cardKey}" data-template-id="${g.template_id}" data-canon-idx="${canon.index}" data-cache-key="${cacheKey}">
+          return `<div class="conn-card ${isActive ? 'active' : ''} ${isOversized ? 'oversized' : ''}" data-card-key="${cardKey}" data-template-id="${g.template_id}" data-canon-idx="${canon.index}" data-cache-key="${cacheKey}">
             <div class="conn-card-thumb">
               <img src="${imgSrc}" alt="${g.degree}-way connector preview" />
               <span class="conn-card-qty">× ${g.count}</span>
               ${stlBytes ? '<span class="conn-card-stl-tag">STL</span>' : ''}
+              ${isOversized ? `<span class="conn-card-warn-tag" title="Exceeds ${metrics.bedMm} mm printer bed">&gt; ${metrics.bedMm} mm bed</span>` : ''}
             </div>
             <div class="conn-card-body">
               <div class="conn-card-row">
-                <span class="conn-card-title">${g.degree}-way hub</span>
+                <span class="conn-card-title">${g.degree}-way hub${mirrorTag}</span>
                 <span class="conn-card-size">${formatSpan(canon, stlSize)}</span>
               </div>
               <div class="conn-card-row">
@@ -2397,12 +2874,14 @@ class StrutHubApp {
 
           const cardKey = `conn:${conn.index}`;
           const isActive = this.activeConnectorHighlightKey === cardKey;
+          const isOversized = metrics.oversizedConnectorIndices.has(conn.index);
 
-          return `<div class="conn-card ${isActive ? 'active' : ''}" data-card-key="${cardKey}" data-conn-idx="${conn.index}" data-cache-key="${cacheKey}">
+          return `<div class="conn-card ${isActive ? 'active' : ''} ${isOversized ? 'oversized' : ''}" data-card-key="${cardKey}" data-conn-idx="${conn.index}" data-cache-key="${cacheKey}">
             <div class="conn-card-thumb">
               <img src="${imgSrc}" alt="${conn.id} connector preview" />
               <span class="conn-card-qty">${conn.id}</span>
               ${stlBytes ? '<span class="conn-card-stl-tag">STL</span>' : ''}
+              ${isOversized ? `<span class="conn-card-warn-tag">&gt; ${metrics.bedMm} mm</span>` : ''}
             </div>
             <div class="conn-card-body">
               <div class="conn-card-row">
@@ -2446,22 +2925,7 @@ class StrutHubApp {
       });
     });
 
-    // Estimate print bed plates cleanly from footprint spans
-    const bedMm = Math.max(120, this.frameParams.printer_bed_mm);
-    const usableBedArea = Math.pow(bedMm - 16, 2);
-    const totalFootprint = frame.connectors.reduce((acc, c) => {
-      const s = Math.max(c.approx_span_mm, 28) + 10;
-      return acc + s * s * 0.72;
-    }, 0);
-    const estPlates = Math.max(1, Math.ceil(totalFootprint / Math.max(1, usableBedArea)));
-
-    const foot = document.getElementById('conn-gallery-foot');
-    if (foot) {
-      const shapesWord = frame.template_groups.length === 1 ? 'unique shape' : 'unique shapes';
-      const plateWord = estPlates === 1 ? 'plate' : 'plates';
-      foot.textContent = `${frame.connectors.length} connectors · ${frame.template_groups.length} ${shapesWord} · ~${estPlates} ${plateWord} (${bedMm} mm bed)`;
-    }
-
+    this.updateConnectorGalleryFooter();
     this.updateRenderStlsButton();
   }
 
@@ -2546,6 +3010,7 @@ class StrutHubApp {
       if (token === this.galleryRenderToken) {
         this.galleryRendering = false;
         if (bar) bar.classList.remove('visible');
+        this.updateConnectorGalleryFooter();
         this.updateRenderStlsButton();
       }
     }

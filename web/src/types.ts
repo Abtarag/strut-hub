@@ -57,6 +57,7 @@ export interface FrameParams {
   saw_kerf_mm: number;
   voxel_size_mm: number;
   excluded_vertices: number[];
+  excluded_edges: [number, number][];
 }
 
 export interface BranchSpec {

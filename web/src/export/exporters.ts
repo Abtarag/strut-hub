@@ -280,11 +280,24 @@ export function downloadProjectZip(
   triggerDownload(new Blob([copy.buffer], { type: 'application/zip' }), `${safeBase}_struthub.zip`);
 }
 
+export interface PrintableConnectorCard {
+  count: number;
+  degree: number;
+  chirality: 'achiral' | 'L' | 'R';
+  hasMirrorTwin: boolean;
+  sizeText: string;
+  memberSummary: string;
+  imgSrc: string;
+  oversized?: boolean;
+}
+
 export function openPrintableGuide(
   modelName: string,
   frame: SolvedFrame,
   params: FrameParams,
   unit: UnitMode = 'mm',
+  connectorCards: PrintableConnectorCard[] = [],
+  printSummary?: { plateCount: number; filamentGrams: number },
 ): void {
   const win = window.open('', '_blank');
   if (!win) return;
@@ -333,6 +346,34 @@ export function openPrintableGuide(
     })
     .join('');
 
+  const connectorSectionHtml =
+    connectorCards.length > 0
+      ? `<h2><span>3. Connectors to 3D Print (${frame.connectors.length} total)</span><span class="muted" style="text-transform:none;letter-spacing:0;">${connectorCards.length} unique ${connectorCards.length === 1 ? 'shape' : 'shapes'}${printSummary ? ` · ~${printSummary.filamentGrams} g PLA · ~${printSummary.plateCount} ${printSummary.plateCount === 1 ? 'plate' : 'plates'}` : ''}</span></h2>
+        <div class="conn-grid">
+          ${connectorCards
+            .map(
+              (c) => `<div class="conn-item">
+                <div class="conn-img-wrap">
+                  ${c.imgSrc ? `<img src="${c.imgSrc}" alt="${c.degree}-way connector" />` : ''}
+                  <span class="conn-qty mono">× ${c.count}</span>
+                </div>
+                <div class="conn-meta">
+                  <div class="conn-meta-row">
+                    <strong>${c.degree}-way${c.hasMirrorTwin ? ` (${c.chirality})` : ''}</strong>
+                    <span class="mono muted">${c.sizeText}</span>
+                  </div>
+                  <div class="conn-meta-row">
+                    <span class="mono muted">${c.memberSummary}</span>
+                    <span class="mono">☐</span>
+                  </div>
+                </div>
+              </div>`,
+            )
+            .join('')}
+        </div>`
+      : '';
+
+  const asmSectionNum = connectorCards.length > 0 ? '4' : '3';
   const sortedEdges = [...frame.edges].sort((a, b) => a.assembly_step - b.assembly_step);
   const edgeItems = sortedEdges
     .map((e) => {
@@ -382,6 +423,14 @@ export function openPrintableGuide(
     .cut-row-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: #666c76; }
     .pipe-checks { display: flex; flex-wrap: wrap; gap: 9px; }
 
+    .conn-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .conn-item { border: 1px solid #d9d6ce; border-radius: 7px; overflow: hidden; break-inside: avoid; }
+    .conn-img-wrap { position: relative; aspect-ratio: 4 / 3; background: #f4f2ec; border-bottom: 1px solid #e6e3db; }
+    .conn-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .conn-qty { position: absolute; top: 5px; left: 5px; padding: 1px 6px; border-radius: 4px; background: rgba(255,255,255,0.92); border: 1px solid #d5d2ca; font-size: 11px; font-weight: 700; }
+    .conn-meta { padding: 6px 8px; font-size: 11.5px; display: flex; flex-direction: column; gap: 2px; }
+    .conn-meta-row { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; }
+
     .asm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 24px; font-size: 12px; }
     .asm-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-bottom: 1px solid #eceae3; }
     .len-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
@@ -402,7 +451,8 @@ export function openPrintableGuide(
 
   <div class="summary">
     <div><strong>Buy:</strong> ${frame.stock_plan.length} pipes (${formatStockLength(params.stock_length_mm, unit)} each)</div>
-    <div><strong>Total cuts:</strong> ${frame.edges.length} pieces</div>
+    <div><strong>Cut:</strong> ${frame.edges.length} pieces</div>
+    <div><strong>Print:</strong> ${frame.connectors.length} connectors${printSummary ? ` (~${printSummary.filamentGrams} g PLA)` : ''}</div>
     <div><strong>Units:</strong> ${unit === 'in' ? 'Inches (1/16")' : 'Millimeters'}</div>
   </div>
 
@@ -412,7 +462,9 @@ export function openPrintableGuide(
   <h2><span>2. How to Cut Your ${frame.stock_plan.length} Pipes</span><span class="muted" style="text-transform:none;letter-spacing:0;">Piece lengths above · Tape marks from left end below</span></h2>
   ${patternRows}
 
-  <h2><span>3. Assembly Order &amp; Pipe Labels</span><span class="muted" style="text-transform:none;letter-spacing:0;">Match to engraved connector IDs (${params.template_mode ? 'T#-1' : 'C#-1'}, 2, 3…)</span></h2>
+  ${connectorSectionHtml}
+
+  <h2><span>${asmSectionNum}. Assembly Order &amp; Pipe Labels</span><span class="muted" style="text-transform:none;letter-spacing:0;">Match to engraved connector IDs (${params.template_mode ? 'T#-1' : 'C#-1'}, 2, 3…)</span></h2>
   <div class="asm-grid">${edgeItems}</div>
 </body>
 </html>`);

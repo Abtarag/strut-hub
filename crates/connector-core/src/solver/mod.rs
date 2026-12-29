@@ -76,6 +76,9 @@ pub struct FrameParams {
     /// Optional raw graph vertex indices removed by the user (e.g. to create openings/doorways).
     #[serde(default)]
     pub excluded_vertices: Vec<usize>,
+    /// Optional raw graph edge pairs `[u, v]` removed individually by the user.
+    #[serde(default)]
+    pub excluded_edges: Vec<[usize; 2]>,
 }
 
 fn default_pipe_id() -> f32 {
@@ -120,6 +123,7 @@ impl Default for FrameParams {
             saw_kerf_mm: 3.0,
             voxel_size_mm: 0.0,
             excluded_vertices: Vec::new(),
+            excluded_edges: Vec::new(),
         }
     }
 }
@@ -350,18 +354,25 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
 
     let scaled_verts: Vec<Vec3> = raw_verts.iter().map(|&v| (v - center_xy) * scale).collect();
 
-    // 2. Filter out user-removed vertices (and any vertices that become isolated/degree-0),
-    //    keeping original scale/centering locked so removing hubs never shifts or shrinks the frame!
+    // 2. Filter out user-removed vertices and individual edges (and any vertices that become degree-0),
+    //    keeping original scale/centering locked so removing hubs/pipes never shifts or shrinks the frame!
     let excluded_set: std::collections::HashSet<usize> =
         params.excluded_vertices.iter().copied().collect();
+    let excluded_edge_set: std::collections::HashSet<[usize; 2]> = params
+        .excluded_edges
+        .iter()
+        .map(|&[a, b]| if a < b { [a, b] } else { [b, a] })
+        .collect();
     let mut surviving_raw_edges: Vec<[usize; 2]> = Vec::with_capacity(graph.edges.len());
     let mut raw_deg = vec![0usize; scaled_verts.len()];
     for &[u, v] in &graph.edges {
+        let key = if u < v { [u, v] } else { [v, u] };
         if u < scaled_verts.len()
             && v < scaled_verts.len()
             && u != v
             && !excluded_set.contains(&u)
             && !excluded_set.contains(&v)
+            && !excluded_edge_set.contains(&key)
         {
             surviving_raw_edges.push([u, v]);
             raw_deg[u] += 1;
@@ -369,7 +380,7 @@ pub fn solve_frame(graph: &PreparedGraph, params: &FrameParams) -> Result<Solved
         }
     }
     if surviving_raw_edges.is_empty() {
-        return Err("Cannot remove all hubs — at least one strut must remain.".to_string());
+        return Err("Cannot remove all hubs or pipes — at least one strut must remain.".to_string());
     }
 
     // Canonical bottom-to-top spatial ordering of surviving active vertices

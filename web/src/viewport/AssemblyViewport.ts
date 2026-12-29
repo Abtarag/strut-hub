@@ -8,6 +8,7 @@ export interface AssemblySelectionCallbacks {
   onSelectConnector: (connectorIdx: number) => void;
   onSelectEdge: (edgeIdx: number) => void;
   onRestoreVertex?: (rawVertexIdx: number) => void;
+  onRestoreEdge?: (edgePair: [number, number]) => void;
 }
 
 const COLOR_STRUT_OK = 0x3b6c9c;
@@ -157,6 +158,8 @@ export class AssemblyViewport {
     const hitData = hits[0].object.userData;
     if (hitData.kind === 'removed_vertex') {
       this.callbacks.onRestoreVertex?.(hitData.vertexIndex as number);
+    } else if (hitData.kind === 'removed_edge') {
+      this.callbacks.onRestoreEdge?.(hitData.edgePair as [number, number]);
     } else if (hitData.kind === 'connector') {
       this.setSelection(hitData.index as number, null);
       this.callbacks.onSelectConnector(hitData.index as number);
@@ -231,8 +234,14 @@ export class AssemblyViewport {
     this.gridHelper.position.y = -0.5;
     this.scene.add(this.gridHelper);
 
-    // 2. Translucent ghost original surface (opening up faces touching removed hubs!)
+    // 2. Translucent ghost original surface (opening up faces touching removed hubs or edges!)
     const excludedSet = new Set(params.excluded_vertices ?? []);
+    const excludedEdgeKeys = new Set<string>(
+      (params.excluded_edges ?? []).map(([a, b]) => (a < b ? `${a}:${b}` : `${b}:${a}`)),
+    );
+    const hasExcludedEdge = (a: number, b: number) =>
+      excludedEdgeKeys.has(a < b ? `${a}:${b}` : `${b}:${a}`);
+
     if (graph.vertices.length > 0) {
       let bminX = Infinity, bminY = Infinity, bminZ = Infinity;
       let bmaxX = -Infinity, bmaxY = -Infinity, bmaxZ = -Infinity;
@@ -251,7 +260,13 @@ export class AssemblyViewport {
 
       if (graph.triangles.length > 0) {
         const activeTris = graph.triangles.filter(
-          (tri) => !excludedSet.has(tri[0]) && !excludedSet.has(tri[1]) && !excludedSet.has(tri[2]),
+          (tri) =>
+            !excludedSet.has(tri[0]) &&
+            !excludedSet.has(tri[1]) &&
+            !excludedSet.has(tri[2]) &&
+            !hasExcludedEdge(tri[0], tri[1]) &&
+            !hasExcludedEdge(tri[1], tri[2]) &&
+            !hasExcludedEdge(tri[2], tri[0]),
         );
         if (activeTris.length > 0) {
           const posArr = new Float32Array(activeTris.length * 9);
@@ -303,6 +318,37 @@ export class AssemblyViewport {
           orb.userData = { kind: 'removed_vertex', vertexIndex: vi };
           this.removedGroup.add(orb);
           this.removedPickables.push(orb);
+        }
+      }
+
+      // Render clickable ghosted pipes at individually removed edges (visible in Edit Mode)
+      if ((params.excluded_edges?.length ?? 0) > 0) {
+        const upAxis = new THREE.Vector3(0, 1, 0);
+        const edgeGhostGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, false);
+        const edgeGhostMat = new THREE.MeshBasicMaterial({
+          color: 0xc22e2e,
+          transparent: true,
+          opacity: 0.26,
+          wireframe: true,
+        });
+        const ghostR = Math.max(pipeR * 1.15, maxDim * 0.008);
+        for (const [u, v] of params.excluded_edges) {
+          if (excludedSet.has(u) || excludedSet.has(v)) continue;
+          const vu = graph.vertices[u];
+          const vv = graph.vertices[v];
+          if (!vu || !vv) continue;
+          const pa = toScene([(vu[0] - cx) * scale, (vu[1] - cy) * scale, (vu[2] - bminZ) * scale]);
+          const pb = toScene([(vv[0] - cx) * scale, (vv[1] - cy) * scale, (vv[2] - bminZ) * scale]);
+          const diff = new THREE.Vector3().subVectors(pb, pa);
+          const len = diff.length();
+          if (len < 1) continue;
+          const ghostPipe = new THREE.Mesh(edgeGhostGeo, edgeGhostMat.clone());
+          ghostPipe.position.copy(pa).addScaledVector(diff, 0.5);
+          ghostPipe.quaternion.setFromUnitVectors(upAxis, diff.normalize());
+          ghostPipe.scale.set(ghostR, len, ghostR);
+          ghostPipe.userData = { kind: 'removed_edge', edgePair: [Math.min(u, v), Math.max(u, v)] };
+          this.removedGroup.add(ghostPipe);
+          this.removedPickables.push(ghostPipe);
         }
       }
       this.removedGroup.visible = this.editMode;
