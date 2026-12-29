@@ -58,6 +58,7 @@ export class AssemblyViewport {
   private selectedConnectorIdx = 0;
   private selectedEdgeIdx: number | null = null;
   private highlightedEdges: Set<number> | null = null;
+  private highlightedConnectors: Set<number> | null = null;
   private highlightedEdgeColor = COLOR_STRUT_SELECTED;
   private assemblyStepFilter: number | null = null; // null = show full frame
 
@@ -844,6 +845,7 @@ export class AssemblyViewport {
     this.selectedConnectorIdx = connectorIdx;
     this.selectedEdgeIdx = edgeIdx;
     this.highlightedEdges = null;
+    this.highlightedConnectors = null;
     this.applyHighlightColors();
   }
 
@@ -851,6 +853,17 @@ export class AssemblyViewport {
     this.highlightedEdges = edgeIndices && edgeIndices.length > 0 ? new Set(edgeIndices) : null;
     this.highlightedEdgeColor = colorHex;
     if (this.highlightedEdges) {
+      this.selectedEdgeIdx = null;
+      this.highlightedConnectors = null;
+    }
+    this.applyHighlightColors();
+  }
+
+  setHighlightedConnectors(connectorIndices: number[] | null): void {
+    this.highlightedConnectors =
+      connectorIndices && connectorIndices.length > 0 ? new Set(connectorIndices) : null;
+    if (this.highlightedConnectors) {
+      this.highlightedEdges = null;
       this.selectedEdgeIdx = null;
     }
     this.applyHighlightColors();
@@ -977,10 +990,12 @@ export class AssemblyViewport {
     this.connectorGroups.forEach((grp, idx) => {
       const conn = this.currentFrame!.connectors[idx];
       const mat = grp.userData.material as THREE.MeshStandardMaterial;
-      const isSelected =
-        idx === this.selectedConnectorIdx ||
-        (selectedEdge !== null &&
-          (selectedEdge.from_connector_idx === idx || selectedEdge.to_connector_idx === idx));
+      const hasMultiConnHighlight = this.highlightedConnectors !== null;
+      const isSelected = hasMultiConnHighlight
+        ? this.highlightedConnectors!.has(idx)
+        : idx === this.selectedConnectorIdx ||
+          (selectedEdge !== null &&
+            (selectedEdge.from_connector_idx === idx || selectedEdge.to_connector_idx === idx));
 
       if (stepMax !== null && !activeConnsInStep.has(idx)) {
         mat.color.setHex(0xb8b4ab);
@@ -995,6 +1010,8 @@ export class AssemblyViewport {
 
       if (isSelected) {
         mat.color.setHex(COLOR_HUB_SELECTED);
+      } else if (hasMultiConnHighlight) {
+        mat.color.setHex(0xb5b9c0);
       } else if (conn.status === 'error') {
         mat.color.setHex(COLOR_HUB_ERR);
       } else if (conn.status === 'warn') {
@@ -1005,12 +1022,14 @@ export class AssemblyViewport {
         mat.color.setHex(COLOR_HUB_OK);
       }
 
-      mat.transparent = this.showXray;
-      mat.opacity = this.showXray ? 0.45 : 1.0;
-      mat.depthWrite = !this.showXray;
+      const dimHub = hasMultiConnHighlight && !isSelected;
+      mat.transparent = this.showXray || dimHub;
+      mat.opacity = dimHub ? 0.35 : this.showXray ? 0.45 : 1.0;
+      mat.depthWrite = !this.showXray && !dimHub;
 
       const sprite = this.labelSprites[idx];
       if (sprite) {
+        sprite.visible = hasMultiConnHighlight ? isSelected : true;
         const wasActive = Boolean(sprite.userData.active);
         if (wasActive !== isSelected) {
           sprite.userData.active = isSelected;

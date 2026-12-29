@@ -17,6 +17,7 @@ import type {
 import { WasmWorkerPool } from './workers/workerPool';
 import { AssemblyViewport, type ScaleRefKind } from './viewport/AssemblyViewport';
 import { ConnectorViewport } from './viewport/ConnectorViewport';
+import { ConnectorThumbnailer } from './viewport/ConnectorThumbnailer';
 import {
   buildCutListCsv,
   downloadNested3mfExport,
@@ -37,12 +38,14 @@ import {
 } from './export/cutDrawings';
 
 type WorkspaceMode = 'design' | 'edit' | 'export';
-type SheetTab = 'stock' | 'cutlist' | 'downloads';
+type SheetTab = 'stock' | 'connectors' | 'cutlist' | 'downloads';
+type ConnectorGalleryMode = 'grouped' | 'all';
 
 class StrutHubApp {
   private pool!: WasmWorkerPool;
   private assemblyView!: AssemblyViewport;
   private connectorView!: ConnectorViewport;
+  private thumbnailer = new ConnectorThumbnailer();
 
   private expertMode = false;
   private editMode = false;
@@ -51,6 +54,12 @@ class StrutHubApp {
   private showTapeMarks = true;
   private completedEdgeIds = new Set<string>();
   private activeCutGroupFilter: string | null = null;
+  private activeSheetTab: SheetTab = 'stock';
+  private connectorGalleryMode: ConnectorGalleryMode = 'grouped';
+  private activeConnectorHighlightKey: string | null = null;
+  private galleryRenderToken = 0;
+  private galleryRendering = false;
+  private openStlModalFn: (() => void) | null = null;
 
   private rawFileBytes: Uint8Array | null = null;
   private currentModelName = 'geodesic_dome.stl';
@@ -555,6 +564,7 @@ class StrutHubApp {
 
             <div class="sheet-tabs" role="tablist">
               <button type="button" class="sheet-tab active" data-sheet="stock" role="tab">Cutting Guide</button>
+              <button type="button" class="sheet-tab" data-sheet="connectors" id="tab-connectors" role="tab">Connectors</button>
               <button type="button" class="sheet-tab" data-sheet="cutlist" role="tab">All Pieces</button>
               <button type="button" class="sheet-tab" data-sheet="downloads" role="tab">Export Files</button>
             </div>
@@ -612,6 +622,30 @@ class StrutHubApp {
             <div class="cut-guide-footnote">
               <span>Dashed tail = leftover offcut</span>
               <span>Click any length to highlight in 3D</span>
+            </div>
+          </div>
+
+          <!-- CONNECTORS VISUAL GALLERY PANE -->
+          <div class="sheet-pane" id="sheet-connectors">
+            <div class="conn-gallery-bar">
+              <div class="conn-view-seg" id="seg-conn-view" role="group" aria-label="Connector Grouping">
+                <button type="button" class="conn-view-btn active" data-conn-view="grouped" id="btn-conn-grouped">By Shape</button>
+                <button type="button" class="conn-view-btn" data-conn-view="all" id="btn-conn-all">All</button>
+              </div>
+              <button type="button" class="btn btn-sm" id="btn-render-all-stls" title="Calculate exact 3D-printable STL meshes now so you can preview every connector and export faster">
+                Render Print STLs
+              </button>
+            </div>
+
+            <div class="conn-render-bar" id="conn-render-bar">
+              <div class="conn-render-fill" id="conn-render-fill"></div>
+            </div>
+
+            <div class="conn-gallery-grid" id="connector-gallery-grid"></div>
+
+            <div class="cut-guide-footnote">
+              <span id="conn-gallery-foot">—</span>
+              <span>Click a card to locate in 3D</span>
             </div>
           </div>
 
@@ -845,9 +879,17 @@ class StrutHubApp {
       this.setEditMode(shouldEdit);
     }
 
-    if (mode !== 'export' && this.activeCutGroupFilter !== null) {
-      this.activeCutGroupFilter = null;
-      this.assemblyView.setHighlightedEdges(null);
+    if (mode !== 'export') {
+      if (this.activeCutGroupFilter !== null) {
+        this.activeCutGroupFilter = null;
+        this.assemblyView.setHighlightedEdges(null);
+      }
+      if (this.activeConnectorHighlightKey !== null) {
+        this.activeConnectorHighlightKey = null;
+        this.assemblyView.setHighlightedConnectors(null);
+      }
+    } else if (this.activeSheetTab === 'connectors') {
+      this.renderConnectorGallery();
     }
 
     // Re-fit camera smoothly when switching workspace layouts
@@ -857,12 +899,20 @@ class StrutHubApp {
   }
 
   private setSheetTab(tab: SheetTab): void {
+    this.activeSheetTab = tab;
     document.querySelectorAll<HTMLButtonElement>('.sheet-tab').forEach((b) => {
       b.classList.toggle('active', b.dataset.sheet === tab);
     });
     document.querySelectorAll<HTMLElement>('.sheet-pane').forEach((p) => {
       p.classList.toggle('active', p.id === `sheet-${tab}`);
     });
+    if (tab !== 'connectors' && this.activeConnectorHighlightKey !== null) {
+      this.activeConnectorHighlightKey = null;
+      this.assemblyView.setHighlightedConnectors(null);
+    }
+    if (tab === 'connectors') {
+      this.renderConnectorGallery();
+    }
   }
 
   private setExpertMode(enabled: boolean): void {
@@ -960,7 +1010,24 @@ class StrutHubApp {
           b.classList.toggle('active', b === btn);
         });
         this.renderCutListAndStock();
+        if (this.activeSheetTab === 'connectors') {
+          this.renderConnectorGallery();
+        }
       });
+    });
+    document.querySelectorAll<HTMLButtonElement>('#seg-conn-view .conn-view-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.connectorGalleryMode = btn.dataset.connView as ConnectorGalleryMode;
+        document.querySelectorAll<HTMLButtonElement>('#seg-conn-view .conn-view-btn').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        this.activeConnectorHighlightKey = null;
+        this.assemblyView.setHighlightedConnectors(null);
+        this.renderConnectorGallery();
+      });
+    });
+    document.getElementById('btn-render-all-stls')!.addEventListener('click', () => {
+      void this.renderAllConnectorStls();
     });
     const togTape = document.getElementById('tog-tape-marks') as HTMLInputElement;
     togTape.addEventListener('change', () => {
@@ -1113,6 +1180,7 @@ class StrutHubApp {
       modalSlot.insertBefore(connCanvas, modalSlot.firstChild);
       stlModal.classList.add('visible');
     };
+    this.openStlModalFn = openStlModal;
     document.getElementById('btn-open-stl-modal')!.addEventListener('click', openStlModal);
     document.getElementById('btn-close-stl-modal')!.addEventListener('click', closeStlModal);
     stlModal.addEventListener('click', (e) => {
@@ -1684,6 +1752,9 @@ class StrutHubApp {
     try {
       this.stopAssemblyPlayback();
       this.stlCache.clear();
+      this.thumbnailer.clearCache();
+      this.galleryRenderToken++;
+      this.galleryRendering = false;
       this.showingFitGauge = false;
       this.frame = await this.pool.solveFrame(this.graph, this.frameParams);
       this.selectedConnectorIdx = Math.min(
@@ -1705,11 +1776,15 @@ class StrutHubApp {
 
       this.completedEdgeIds.clear();
       this.activeCutGroupFilter = null;
+      this.activeConnectorHighlightKey = null;
 
       this.assemblyView.updateFrame(this.graph, this.frame, this.frameParams, refitCamera);
       this.renderSummaryAndDiagnostics();
       this.renderConnectorSelect();
       this.renderCutListAndStock();
+      if (this.activeSheetTab === 'connectors') {
+        this.renderConnectorGallery();
+      }
       this.selectConnector(this.selectedConnectorIdx);
       this.syncEditModeUi();
     } catch (err) {
@@ -1988,14 +2063,22 @@ class StrutHubApp {
       btn.classList.toggle('active', Math.abs(stockLen - presetVal) < 2);
     });
 
-    // 1. Plain shopping summary strip
+    // 1. Plain shopping + printing summary strip
     const buyMain = document.getElementById('buy-summary-main')!;
     const pipeWord = frame.stock_plan.length === 1 ? 'pipe' : 'pipes';
+    const connWord = frame.connectors.length === 1 ? 'connector' : 'connectors';
     buyMain.innerHTML = `
       <span>Buy <strong>${frame.stock_plan.length} ${pipeWord}</strong> (${formatStockLength(stockLen, unit)} each)</span>
       <span class="buy-sep">·</span>
-      <span><strong>${frame.edges.length}</strong> pieces (${frame.cut_groups.length} ${frame.cut_groups.length === 1 ? 'length' : 'lengths'})</span>
+      <span><strong>${frame.edges.length}</strong> pieces</span>
+      <span class="buy-sep">·</span>
+      <span>Print <strong>${frame.connectors.length} ${connWord}</strong></span>
     `;
+
+    const connTab = document.getElementById('tab-connectors');
+    if (connTab) {
+      connTab.textContent = `Connectors (${frame.connectors.length})`;
+    }
 
     const legendEl = document.getElementById('cut-guide-legend');
     if (legendEl) {
@@ -2144,6 +2227,328 @@ class StrutHubApp {
         this.selectEdge(parseInt(row.dataset.edgeIdx!, 10));
       });
     });
+  }
+
+  private getConnectorExportTargets(): ConnectorSpec[] {
+    if (!this.frame) return [];
+    if (this.frameParams.template_mode) {
+      return this.frame.template_groups.map((g) => this.frame!.connectors[g.canonical_connector_idx]);
+    }
+    // Put canonical representatives of each unique shape first so grouped cards upgrade immediately
+    const seen = new Set<number>();
+    const ordered: ConnectorSpec[] = [];
+    for (const g of this.frame.template_groups) {
+      const c = this.frame.connectors[g.canonical_connector_idx];
+      if (c && !seen.has(c.index)) {
+        seen.add(c.index);
+        ordered.push(c);
+      }
+    }
+    for (const c of this.frame.connectors) {
+      if (!seen.has(c.index)) {
+        seen.add(c.index);
+        ordered.push(c);
+      }
+    }
+    return ordered;
+  }
+
+  private updateRenderStlsButton(): void {
+    const btn = document.getElementById('btn-render-all-stls') as HTMLButtonElement | null;
+    if (!btn || !this.frame) return;
+
+    if (this.galleryRendering) return;
+
+    const targets = this.getConnectorExportTargets();
+    const cachedCount = targets.filter((c) => this.stlCache.has(this.cacheKeyFor(c))).length;
+    const allReady = targets.length > 0 && cachedCount >= targets.length;
+
+    btn.disabled = allReady;
+    btn.classList.toggle('btn-stls-ready', allReady);
+    btn.textContent = allReady ? 'All STLs Ready ✓' : 'Render Print STLs';
+  }
+
+  private renderConnectorGallery(): void {
+    if (!this.frame) return;
+    const frame = this.frame;
+    const unit = this.cutUnit;
+
+    const groupedBtn = document.getElementById('btn-conn-grouped');
+    const allBtn = document.getElementById('btn-conn-all');
+    if (groupedBtn) groupedBtn.textContent = `By Shape (${frame.template_groups.length})`;
+    if (allBtn) allBtn.textContent = `All (${frame.connectors.length})`;
+
+    const grid = document.getElementById('connector-gallery-grid');
+    if (!grid) return;
+
+    const isGrouped = this.connectorGalleryMode === 'grouped';
+    grid.classList.toggle('compact', !isGrouped);
+
+    const idToIdx = new Map<string, number>();
+    for (const c of frame.connectors) {
+      idToIdx.set(c.id, c.index);
+    }
+
+    const geomTag = `${this.frameParams.joint_style}:${this.frameParams.tube_profile}:${this.frameParams.pipe_od_mm}:${this.frameParams.pipe_id_mm}:${this.frameParams.wall_thickness_mm}:${this.frameParams.fit_clearance_mm}:${this.frameParams.engagement_depth_mm}:${this.frameParams.target_size_mm}`;
+
+    const formatSpan = (conn: ConnectorSpec, stlSize?: [number, number, number]): string => {
+      if (stlSize) {
+        const maxPlan = Math.max(stlSize[0], stlSize[1]);
+        const h = stlSize[2];
+        return unit === 'in'
+          ? `${formatLength(maxPlan, 'in')} × ${formatLength(h, 'in')}`
+          : `${Math.round(maxPlan)}×${Math.round(h)} mm`;
+      }
+      return unit === 'in'
+        ? `~${formatLength(conn.approx_span_mm, 'in')}`
+        : `~${Math.round(conn.approx_span_mm)} mm`;
+    };
+
+    if (isGrouped) {
+      const sortedGroups = [...frame.template_groups].sort(
+        (a, b) => b.count - a.count || b.degree - a.degree,
+      );
+
+      grid.innerHTML = sortedGroups
+        .map((g) => {
+          const canon = frame.connectors[g.canonical_connector_idx];
+          const cacheKey = this.cacheKeyFor(canon);
+          const stlBytes = this.stlCache.get(cacheKey);
+          let imgSrc = '';
+          let stlSize: [number, number, number] | undefined;
+
+          if (stlBytes) {
+            const rendered = this.thumbnailer.renderStlThumbnail(stlBytes, cacheKey);
+            imgSrc = rendered.dataUrl;
+            stlSize = rendered.sizeMm;
+          } else {
+            imgSrc = this.thumbnailer.renderPreviewThumbnail(
+              canon,
+              this.frameParams,
+              `prev:${canon.id}:${geomTag}`,
+            );
+          }
+
+          const cardKey = `grp:${g.template_id}`;
+          const isActive = this.activeConnectorHighlightKey === cardKey;
+          const previewIds = g.member_ids.slice(0, 3).join(', ');
+          const extraCnt = g.member_ids.length - 3;
+          const membersLabel = extraCnt > 0 ? `${previewIds} +${extraCnt}` : previewIds;
+
+          return `<div class="conn-card ${isActive ? 'active' : ''}" data-card-key="${cardKey}" data-template-id="${g.template_id}" data-canon-idx="${canon.index}" data-cache-key="${cacheKey}">
+            <div class="conn-card-thumb">
+              <img src="${imgSrc}" alt="${g.degree}-way connector preview" />
+              <span class="conn-card-qty">× ${g.count}</span>
+              ${stlBytes ? '<span class="conn-card-stl-tag">STL</span>' : ''}
+            </div>
+            <div class="conn-card-body">
+              <div class="conn-card-row">
+                <span class="conn-card-title">${g.degree}-way hub</span>
+                <span class="conn-card-size">${formatSpan(canon, stlSize)}</span>
+              </div>
+              <div class="conn-card-row">
+                <span class="conn-card-sub" title="${g.member_ids.join(', ')}">${membersLabel}</span>
+                <button type="button" class="conn-inspect-btn" data-inspect-idx="${canon.index}">Inspect</button>
+              </div>
+            </div>
+          </div>`;
+        })
+        .join('');
+
+      grid.querySelectorAll<HTMLElement>('.conn-card').forEach((card) => {
+        card.addEventListener('click', () => {
+          const cardKey = card.dataset.cardKey!;
+          const tid = card.dataset.templateId!;
+          if (this.activeConnectorHighlightKey === cardKey) {
+            this.activeConnectorHighlightKey = null;
+            this.assemblyView.setHighlightedConnectors(null);
+          } else {
+            this.activeConnectorHighlightKey = cardKey;
+            const grp = frame.template_groups.find((x) => x.template_id === tid);
+            const indices = (grp?.member_ids ?? [])
+              .map((id) => idToIdx.get(id))
+              .filter((v): v is number => v !== undefined);
+            this.assemblyView.setHighlightedConnectors(indices);
+          }
+          grid.querySelectorAll<HTMLElement>('.conn-card').forEach((c) => {
+            c.classList.toggle('active', c.dataset.cardKey === this.activeConnectorHighlightKey);
+          });
+        });
+      });
+    } else {
+      grid.innerHTML = frame.connectors
+        .map((conn) => {
+          const cacheKey = this.cacheKeyFor(conn);
+          const stlBytes = this.stlCache.get(cacheKey);
+          let imgSrc = '';
+          let stlSize: [number, number, number] | undefined;
+
+          if (stlBytes) {
+            const rendered = this.thumbnailer.renderStlThumbnail(stlBytes, cacheKey);
+            imgSrc = rendered.dataUrl;
+            stlSize = rendered.sizeMm;
+          } else {
+            imgSrc = this.thumbnailer.renderPreviewThumbnail(
+              conn,
+              this.frameParams,
+              `prev:${conn.id}:${geomTag}`,
+            );
+          }
+
+          const cardKey = `conn:${conn.index}`;
+          const isActive = this.activeConnectorHighlightKey === cardKey;
+
+          return `<div class="conn-card ${isActive ? 'active' : ''}" data-card-key="${cardKey}" data-conn-idx="${conn.index}" data-cache-key="${cacheKey}">
+            <div class="conn-card-thumb">
+              <img src="${imgSrc}" alt="${conn.id} connector preview" />
+              <span class="conn-card-qty">${conn.id}</span>
+              ${stlBytes ? '<span class="conn-card-stl-tag">STL</span>' : ''}
+            </div>
+            <div class="conn-card-body">
+              <div class="conn-card-row">
+                <span class="conn-card-title">${conn.branches.length}-way</span>
+                <span class="conn-card-size">${formatSpan(conn, stlSize)}</span>
+              </div>
+              <div class="conn-card-row">
+                <span class="conn-card-sub">${conn.bridge_nodes.length > 1 ? 'Bridged' : 'Hub'}</span>
+                <button type="button" class="conn-inspect-btn" data-inspect-idx="${conn.index}">Inspect</button>
+              </div>
+            </div>
+          </div>`;
+        })
+        .join('');
+
+      grid.querySelectorAll<HTMLElement>('.conn-card').forEach((card) => {
+        card.addEventListener('click', () => {
+          const cardKey = card.dataset.cardKey!;
+          const idx = parseInt(card.dataset.connIdx!, 10);
+          if (this.activeConnectorHighlightKey === cardKey) {
+            this.activeConnectorHighlightKey = null;
+            this.assemblyView.setHighlightedConnectors(null);
+          } else {
+            this.activeConnectorHighlightKey = cardKey;
+            this.assemblyView.setHighlightedConnectors([idx]);
+          }
+          grid.querySelectorAll<HTMLElement>('.conn-card').forEach((c) => {
+            c.classList.toggle('active', c.dataset.cardKey === this.activeConnectorHighlightKey);
+          });
+        });
+      });
+    }
+
+    // Wire Inspect buttons to open Full-View 3D STL modal directly
+    grid.querySelectorAll<HTMLButtonElement>('[data-inspect-idx]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const idx = parseInt(btn.dataset.inspectIdx!, 10);
+        this.selectConnector(idx);
+        this.openStlModalFn?.();
+      });
+    });
+
+    // Estimate print bed plates cleanly from footprint spans
+    const bedMm = Math.max(120, this.frameParams.printer_bed_mm);
+    const usableBedArea = Math.pow(bedMm - 16, 2);
+    const totalFootprint = frame.connectors.reduce((acc, c) => {
+      const s = Math.max(c.approx_span_mm, 28) + 10;
+      return acc + s * s * 0.72;
+    }, 0);
+    const estPlates = Math.max(1, Math.ceil(totalFootprint / Math.max(1, usableBedArea)));
+
+    const foot = document.getElementById('conn-gallery-foot');
+    if (foot) {
+      const shapesWord = frame.template_groups.length === 1 ? 'unique shape' : 'unique shapes';
+      const plateWord = estPlates === 1 ? 'plate' : 'plates';
+      foot.textContent = `${frame.connectors.length} connectors · ${frame.template_groups.length} ${shapesWord} · ~${estPlates} ${plateWord} (${bedMm} mm bed)`;
+    }
+
+    this.updateRenderStlsButton();
+  }
+
+  private async renderAllConnectorStls(): Promise<void> {
+    if (!this.frame || this.galleryRendering) return;
+
+    const targets = this.getConnectorExportTargets();
+    const missing = targets.filter((c) => !this.stlCache.has(this.cacheKeyFor(c)));
+    if (missing.length === 0) {
+      this.updateRenderStlsButton();
+      return;
+    }
+
+    const token = ++this.galleryRenderToken;
+    this.galleryRendering = true;
+
+    const btn = document.getElementById('btn-render-all-stls') as HTMLButtonElement | null;
+    const bar = document.getElementById('conn-render-bar');
+    const fill = document.getElementById('conn-render-fill');
+
+    const total = targets.length;
+    let done = total - missing.length;
+
+    const syncProgress = () => {
+      const pct = Math.round((done / Math.max(1, total)) * 100);
+      if (btn) {
+        btn.disabled = true;
+        btn.classList.remove('btn-stls-ready');
+        btn.textContent = `Rendering ${done} / ${total}…`;
+      }
+      if (bar) bar.classList.add('visible');
+      if (fill) fill.style.width = `${pct}%`;
+    };
+
+    syncProgress();
+
+    try {
+      const unit = this.cutUnit;
+      await Promise.all(
+        missing.map(async (conn) => {
+          if (token !== this.galleryRenderToken) return;
+          const key = this.cacheKeyFor(conn);
+          const stl = await this.pool.generateConnectorStl(conn, this.frameParams);
+          if (token !== this.galleryRenderToken) return;
+
+          this.stlCache.set(key, stl);
+          done++;
+          syncProgress();
+
+          // Upgrade matching card thumbnail(s) in-place with zero scroll jump
+          const matchingCards = document.querySelectorAll<HTMLElement>(
+            `#connector-gallery-grid .conn-card[data-cache-key="${CSS.escape(key)}"]`,
+          );
+          if (matchingCards.length > 0) {
+            const { dataUrl, sizeMm } = this.thumbnailer.renderStlThumbnail(stl, key);
+            const maxPlan = Math.max(sizeMm[0], sizeMm[1]);
+            const h = sizeMm[2];
+            const sizeTxt =
+              unit === 'in'
+                ? `${formatLength(maxPlan, 'in')} × ${formatLength(h, 'in')}`
+                : `${Math.round(maxPlan)}×${Math.round(h)} mm`;
+
+            matchingCards.forEach((card) => {
+              const img = card.querySelector<HTMLImageElement>('img');
+              if (img && dataUrl) img.src = dataUrl;
+              const thumb = card.querySelector<HTMLElement>('.conn-card-thumb');
+              if (thumb && !thumb.querySelector('.conn-card-stl-tag')) {
+                const tag = document.createElement('span');
+                tag.className = 'conn-card-stl-tag';
+                tag.textContent = 'STL';
+                thumb.appendChild(tag);
+              }
+              const szEl = card.querySelector<HTMLElement>('.conn-card-size');
+              if (szEl) szEl.textContent = sizeTxt;
+            });
+          }
+        }),
+      );
+    } catch (err) {
+      this.renderErrorBanner(`Connector STL render error: ${String(err)}`);
+    } finally {
+      if (token === this.galleryRenderToken) {
+        this.galleryRendering = false;
+        if (bar) bar.classList.remove('visible');
+        this.updateRenderStlsButton();
+      }
+    }
   }
 
   private async exportBatch(mode: 'zip' | '3mf'): Promise<void> {
