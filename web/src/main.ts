@@ -210,8 +210,8 @@ class StrutHubApp {
             Drag to orbit · Drop an .STL or .OBJ anywhere to start
           </div>
 
-          <!-- DESIGN FLOATING PANEL (MODEL & PIPE STOCK) -->
-          <aside class="floating-panel" id="panel-design" aria-label="Model and Pipe Controls">
+          <!-- DESIGN FLOATING PANEL (MODEL & SIZE) -->
+          <aside class="floating-panel" id="panel-design" aria-label="Model Controls">
             <div class="panel-block">
               <div class="block-head">
                 <h2 class="block-title">Model</h2>
@@ -231,7 +231,7 @@ class StrutHubApp {
             </div>
 
             <div class="panel-block">
-              <div class="field">
+              <div class="field" style="margin-bottom:0;">
                 <div class="field-row">
                   <label for="in-target-size" class="label-with-help">
                     <span id="lbl-target-size">Finished Size (mm)</span>
@@ -244,31 +244,7 @@ class StrutHubApp {
                 </div>
               </div>
 
-              <div class="field">
-                <div class="field-row">
-                  <label for="in-preset">Pipe / Dowel</label>
-                </div>
-                <select id="in-preset" class="input-select">${presetOptions}</select>
-              </div>
-
-              <div class="field">
-                <div class="field-row">
-                  <label>Tube Shape</label>
-                </div>
-                <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Shape">
-                  <button type="button" class="seg-btn active" data-val="round">Round</button>
-                  <button type="button" class="seg-btn" data-val="square">Square</button>
-                </div>
-              </div>
-
-              <div class="field">
-                <div class="field-row">
-                  <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
-                </div>
-                <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
-              </div>
-
-              <div id="basic-error-banner" class="hidden"></div>
+              <div id="basic-error-banner" class="hidden" style="margin-top:10px;"></div>
             </div>
 
             <!-- EXPERT ONLY: Diagnostics & Stability -->
@@ -430,10 +406,27 @@ class StrutHubApp {
             <span id="hub-sub-txt">Click any hub</span>
           </div>
 
-          <!-- CONNECTOR PARAMETERS RIGHT UNDERNEATH THE 3D PREVIEW -->
+          <!-- PIPE & CONNECTOR PARAMETERS RIGHT UNDERNEATH THE 3D PREVIEW -->
           <div class="panel-block">
             <div class="block-head">
-              <h2 class="block-title">Connector Settings</h2>
+              <h2 class="block-title">Pipe &amp; Connector</h2>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label for="in-preset">Pipe / Dowel</label>
+              </div>
+              <select id="in-preset" class="input-select">${presetOptions}</select>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label>Tube Shape</label>
+              </div>
+              <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Shape">
+                <button type="button" class="seg-btn active" data-val="round">Round</button>
+                <button type="button" class="seg-btn" data-val="square">Square</button>
+              </div>
             </div>
 
             <div class="field">
@@ -449,13 +442,12 @@ class StrutHubApp {
               </div>
             </div>
 
-            <div class="field field-grid">
+            <div class="field field-grid" style="margin-bottom:0;">
               <div>
                 <div class="field-row">
-                  <label for="in-clear">Clearance</label>
-                  <button type="button" class="guide-link" id="btn-clearance-guide">Guide</button>
+                  <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
                 </div>
-                <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
+                <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
               </div>
 
               <div id="row-pipe-id" style="display:none;">
@@ -466,6 +458,14 @@ class StrutHubApp {
                   </label>
                 </div>
                 <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
+              </div>
+
+              <div>
+                <div class="field-row">
+                  <label for="in-clear">Clearance</label>
+                  <button type="button" class="guide-link" id="btn-clearance-guide">Guide</button>
+                </div>
+                <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
               </div>
             </div>
           </div>
