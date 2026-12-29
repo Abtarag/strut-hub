@@ -32,7 +32,7 @@ import {
   formatStockLength,
   getEdgeIndicesForGroup,
   getGroupPalette,
-  renderPipeEngineeringSvg,
+  renderCutLineSvg,
   type UnitMode,
 } from './export/cutDrawings';
 
@@ -48,6 +48,7 @@ class StrutHubApp {
   private editMode = false;
   private whisperDismissed = false;
   private cutUnit: UnitMode = 'mm';
+  private showTapeMarks = true;
   private completedPipeIndices = new Set<number>();
   private completedEdgeIds = new Set<string>();
   private activeCutGroupFilter: string | null = null;
@@ -260,6 +261,22 @@ class StrutHubApp {
 
           <!-- EDIT MODEL FLOATING PANEL -->
           <aside class="floating-panel hidden" id="panel-edit" aria-label="Edit Model Controls">
+            <div class="panel-block">
+              <div class="block-head">
+                <h2 class="block-title">Scale Model</h2>
+                <span class="block-meta" id="edit-dim-meta">—</span>
+              </div>
+              <div class="field">
+                <div class="field-row">
+                  <label for="in-edit-size">Finished Size (mm)</label>
+                </div>
+                <div class="size-input-row">
+                  <input id="in-edit-size" type="range" min="250" max="4500" step="25" value="2200" />
+                  <input id="in-edit-size-num" class="input-num" type="number" step="25" min="150" max="10000" value="2200" aria-label="Finished size in millimeters" />
+                </div>
+              </div>
+            </div>
+
             <div class="panel-block">
               <div class="block-head">
                 <h2 class="block-title">Remove Hubs</h2>
@@ -519,17 +536,17 @@ class StrutHubApp {
           </div>
         </aside>
 
-        <!-- CUT & EXPORT FABRICATION WORKSPACE SHEET -->
-        <section class="export-sheet" id="export-sheet" aria-label="Fabrication Cut Sheet and Exports">
+        <!-- CUT & EXPORT SHEET -->
+        <section class="export-sheet" id="export-sheet" aria-label="Cutting Guide and Exports">
           <div class="sheet-header">
             <div class="sheet-top-row">
-              <h2 class="sheet-title">Fabrication &amp; Cut Sheet</h2>
+              <h2 class="sheet-title">Cut &amp; Export</h2>
               <div class="sheet-header-actions">
                 <div class="unit-seg" id="seg-cut-units" role="group" aria-label="Measurement Units">
                   <button type="button" class="unit-btn active" data-unit="mm">mm</button>
                   <button type="button" class="unit-btn" data-unit="in">in (1/16")</button>
                 </div>
-                <button type="button" class="btn btn-sm btn-primary" id="btn-top-blueprint">Print Blueprint</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-top-blueprint">Print Cut Sheet</button>
               </div>
             </div>
 
@@ -539,18 +556,18 @@ class StrutHubApp {
             </div>
 
             <div class="sheet-tabs" role="tablist">
-              <button type="button" class="sheet-tab active" data-sheet="stock" role="tab">Cutting Diagrams</button>
-              <button type="button" class="sheet-tab" data-sheet="cutlist" role="tab">Stop-Block Cut List</button>
-              <button type="button" class="sheet-tab" data-sheet="downloads" role="tab">Downloads &amp; Print</button>
+              <button type="button" class="sheet-tab active" data-sheet="stock" role="tab">Cutting Guide</button>
+              <button type="button" class="sheet-tab" data-sheet="cutlist" role="tab">All Pieces</button>
+              <button type="button" class="sheet-tab" data-sheet="downloads" role="tab">Export Files</button>
             </div>
           </div>
 
-          <!-- CUTTING DIAGRAMS PANE (DEFAULT ACTIVE) -->
+          <!-- CUTTING GUIDE PANE (DEFAULT ACTIVE) -->
           <div class="sheet-pane active" id="sheet-stock">
             <div class="stock-controls-row">
               <div class="stock-left-controls">
-                <div style="width:128px;">
-                  <div class="field-row"><label for="in-stock">Stock Pipe (mm)</label></div>
+                <div style="width:124px;">
+                  <div class="field-row"><label for="in-stock">Pipe Length (mm)</label></div>
                   <input id="in-stock" class="input-num" type="number" step="50" min="300" max="6000" value="3048" />
                 </div>
                 <div class="stock-quick-pills">
@@ -560,7 +577,11 @@ class StrutHubApp {
                   <button type="button" class="btn btn-sm" data-stock-preset="1219">4 ft</button>
                 </div>
               </div>
-              <span class="mono" style="font-size:11px;color:var(--ink-muted);" id="stock-meta">—</span>
+
+              <label class="tape-toggle" title="Show cumulative tape-measure marks measured from the left end of the pipe">
+                <input type="checkbox" id="tog-tape-marks" checked />
+                <span>Tape marks</span>
+              </label>
             </div>
 
             <div class="field-grid expert-only-grid" style="grid-template-columns:1fr 1fr 1fr;margin-bottom:14px;">
@@ -579,19 +600,24 @@ class StrutHubApp {
             </div>
 
             <div class="pattern-list" id="stock-list"></div>
+
+            <div class="cut-guide-footnote">
+              <span id="cut-guide-legend">Piece lengths above the line · Tape marks from left end below</span>
+              <span>Click any cut to show on 3D model</span>
+            </div>
           </div>
 
-          <!-- STOP-BLOCK CUT LIST PANE -->
+          <!-- ALL PIECES PANE -->
           <div class="sheet-pane" id="sheet-cutlist">
             <div class="sheet-section-title">
-              <span>Saw Stop-Block Batches (Click to Highlight in 3D)</span>
+              <span>Lengths to Cut</span>
               <span class="mono" id="groups-meta">—</span>
             </div>
             <div class="stop-block-grid" id="stop-block-grid"></div>
 
             <div class="sheet-section-title" style="margin-top:6px;">
-              <span>Sharpie Labeling &amp; Assembly Order</span>
-              <span style="text-transform:none;font-weight:400;">Click a row to spotlight pipe in 3D</span>
+              <span>Where Each Piece Goes (Assembly Order)</span>
+              <span style="text-transform:none;font-weight:400;">Click a row to highlight in 3D</span>
             </div>
             <div class="filter-pills" id="cut-filter-pills"></div>
             <table class="data-table">
@@ -599,38 +625,37 @@ class StrutHubApp {
                 <tr>
                   <th style="width:28px;"></th>
                   <th>Step</th>
-                  <th>Group</th>
-                  <th>Cut Length</th>
-                  <th>Write on Pipe (Connects)</th>
+                  <th>Length</th>
+                  <th>Connects</th>
                 </tr>
               </thead>
               <tbody id="edges-tbody"></tbody>
             </table>
           </div>
 
-          <!-- DOWNLOADS & PRINT PANE -->
+          <!-- EXPORT FILES PANE -->
           <div class="sheet-pane" id="sheet-downloads">
             <div class="download-list">
               <div class="download-row">
                 <div class="download-info">
-                  <strong>Printable Fabrication Blueprint (PDF / Print)</strong>
-                  <span>Engineering sheet with title block, scaled SVG pipe cutting drawings, tape marks &amp; assembly checklist.</span>
+                  <strong>Printable Cut Sheet (PDF / Print)</strong>
+                  <span>Clean cutting lines, shopping list, and assembly checklist ready to print.</span>
                 </div>
-                <button type="button" class="btn btn-primary" id="btn-sheet-guide">Open Blueprint</button>
+                <button type="button" class="btn btn-primary" id="btn-sheet-guide">Print Cut Sheet</button>
               </div>
 
               <div class="download-row">
                 <div class="download-info">
-                  <strong>Complete Project Package (.ZIP)</strong>
-                  <span>Every labeled connector STL, auto-nested 3MF plates, cut list CSV, and fit test strip.</span>
+                  <strong>All Project Files (.ZIP)</strong>
+                  <span>Every 3D-printable connector STL, print plates, cut list CSV, and fit test strip.</span>
                 </div>
                 <button type="button" class="btn" id="btn-sheet-zip">Download ZIP</button>
               </div>
 
               <div class="download-row">
                 <div class="download-info">
-                  <strong>3D-Printer Build Plates (.3MF)</strong>
-                  <span>All connectors arranged onto ready-to-slice printer plates with zero overlaps.</span>
+                  <strong>3D-Printer Plates (.3MF)</strong>
+                  <span>All connectors arranged onto printer beds with zero overlaps.</span>
                 </div>
                 <button type="button" class="btn" id="btn-sheet-3mf">Download 3MF</button>
               </div>
@@ -638,7 +663,7 @@ class StrutHubApp {
               <div class="download-row">
                 <div class="download-info">
                   <strong>Cut List Spreadsheet (.CSV)</strong>
-                  <span>Compensated pipe cut lengths and connector branch pairings for your workshop.</span>
+                  <span>Exact pipe cut lengths and connector pairs for spreadsheets.</span>
                 </div>
                 <button type="button" class="btn" id="btn-sheet-csv">Download CSV</button>
               </div>
@@ -646,7 +671,7 @@ class StrutHubApp {
               <div class="download-row">
                 <div class="download-info">
                   <strong>5-Size Fit Test Strip</strong>
-                  <span>A fast 10-minute test print with 5 clearances so your pipes fit snugly on the first try.</span>
+                  <span>Quick 10-minute test print to verify snug pipe fit on your printer.</span>
                 </div>
                 <button type="button" class="btn" id="btn-sheet-fit">Preview Strip</button>
               </div>
@@ -929,6 +954,11 @@ class StrutHubApp {
         this.renderCutListAndStock();
       });
     });
+    const togTape = document.getElementById('tog-tape-marks') as HTMLInputElement;
+    togTape.addEventListener('change', () => {
+      this.showTapeMarks = togTape.checked;
+      this.renderCutListAndStock();
+    });
     document.getElementById('btn-top-blueprint')!.addEventListener('click', triggerGuide);
     document.getElementById('btn-sheet-zip')!.addEventListener('click', () => void this.exportBatch('zip'));
     document.getElementById('btn-sheet-3mf')!.addEventListener('click', () => void this.exportBatch('3mf'));
@@ -1155,13 +1185,26 @@ class StrutHubApp {
       this.schedulePrep();
     });
 
-    // Design controls: Size, Preset, Joint Style, Tube Shape
+    // Design & Edit Model controls: Size (synced two-way), Preset, Joint Style, Tube Shape
     const inTarget = document.getElementById('in-target-size') as HTMLInputElement;
-    inTarget.addEventListener('input', () => {
-      this.frameParams.target_size_mm = parseFloat(inTarget.value);
-      document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
+    const inEditSize = document.getElementById('in-edit-size') as HTMLInputElement;
+    const inEditSizeNum = document.getElementById('in-edit-size-num') as HTMLInputElement;
+    const applyTargetSize = (raw: number, syncNumInput = true) => {
+      if (!Number.isFinite(raw)) return;
+      const clamped = Math.max(150, Math.min(10000, Math.round(raw)));
+      this.frameParams.target_size_mm = clamped;
+      const sliderVal = String(Math.max(250, Math.min(4500, clamped)));
+      inTarget.value = sliderVal;
+      inEditSize.value = sliderVal;
+      if (syncNumInput) inEditSizeNum.value = String(clamped);
+      document.getElementById('val-target-size')!.textContent = `${clamped} mm`;
       this.scheduleSolve();
-    });
+    };
+    inTarget.addEventListener('input', () => applyTargetSize(parseFloat(inTarget.value)));
+    inEditSize.addEventListener('input', () => applyTargetSize(parseFloat(inEditSize.value)));
+    inEditSizeNum.addEventListener('input', () =>
+      applyTargetSize(parseFloat(inEditSizeNum.value), false),
+    );
 
     const inPreset = document.getElementById('in-preset') as HTMLSelectElement;
     inPreset.addEventListener('change', () => {
@@ -1402,7 +1445,10 @@ class StrutHubApp {
   }
 
   private syncInputsFromParams(): void {
-    (document.getElementById('in-target-size') as HTMLInputElement).value = String(
+    const sizeSliderVal = String(Math.max(250, Math.min(4500, this.frameParams.target_size_mm)));
+    (document.getElementById('in-target-size') as HTMLInputElement).value = sizeSliderVal;
+    (document.getElementById('in-edit-size') as HTMLInputElement).value = sizeSliderVal;
+    (document.getElementById('in-edit-size-num') as HTMLInputElement).value = String(
       this.frameParams.target_size_mm,
     );
     document.getElementById('val-target-size')!.textContent = `${this.frameParams.target_size_mm} mm`;
@@ -1678,8 +1724,10 @@ class StrutHubApp {
     if (!this.frame) return;
     const s = this.frame.summary;
     const [dx, dy, dz] = s.physical_size_mm;
-    document.getElementById('phys-dim-meta')!.textContent =
-      `${(dx / 1000).toFixed(1)}×${(dy / 1000).toFixed(1)}×${(dz / 1000).toFixed(1)} m`;
+    const dimText = `${(dx / 1000).toFixed(1)}×${(dy / 1000).toFixed(1)}×${(dz / 1000).toFixed(1)} m`;
+    document.getElementById('phys-dim-meta')!.textContent = dimText;
+    const editDim = document.getElementById('edit-dim-meta');
+    if (editDim) editDim.textContent = dimText;
 
     document.getElementById('edit-mesh-meta')!.textContent =
       `${s.connector_count} hubs · ${s.edge_count} pipes`;
@@ -1939,107 +1987,64 @@ class StrutHubApp {
     const kerf = this.frameParams.saw_kerf_mm;
 
     const patterns = buildShopCutPatterns(frame, stockLen, kerf);
-    const totalRawMm = frame.stock_plan.length * stockLen;
-    const yieldPct =
-      totalRawMm > 0 ? Math.min(100, (frame.summary.total_cut_length_mm / totalRawMm) * 100) : 100;
 
-    // 1. Top shopping & yield summary strip
+    // 1. Plain-English shopping summary strip
     const buyMain = document.getElementById('buy-summary-main')!;
+    const pipeWord = frame.stock_plan.length === 1 ? 'pipe' : 'pipes';
     buyMain.innerHTML = `
-      <span>Buy <strong>${frame.stock_plan.length} × ${formatStockLength(stockLen, unit)}</strong></span>
+      <span>Buy <strong>${frame.stock_plan.length} ${pipeWord}</strong> (${formatStockLength(stockLen, unit)} each)</span>
       <span class="buy-sep">·</span>
-      <span><strong>${frame.edges.length}</strong> cuts (${frame.cut_groups.length} lengths)</span>
-      <span class="buy-sep">·</span>
-      <span><strong>${yieldPct.toFixed(1)}%</strong> yield</span>
+      <span><strong>${frame.edges.length}</strong> pieces (${frame.cut_groups.length} ${frame.cut_groups.length === 1 ? 'length' : 'lengths'})</span>
     `;
     this.updateCutProgressPill();
 
-    // 2. Cutting Diagrams tab: Repeatable Engineering Pattern Plates
-    document.getElementById('stock-meta')!.textContent =
-      `${patterns.length} pattern${patterns.length > 1 ? 's' : ''} · ${formatLength(frame.summary.total_waste_mm, unit)} total offcut`;
+    const legendEl = document.getElementById('cut-guide-legend');
+    if (legendEl) {
+      legendEl.textContent = this.showTapeMarks
+        ? 'Piece lengths above the line · Tape marks from left end below'
+        : 'Piece lengths above the line · Vertical ticks show each cut';
+    }
 
+    // 2. Cutting Guide tab: Minimalist Horizontal Dimension-Line Rows
     const stockList = document.getElementById('stock-list')!;
     stockList.innerHTML = patterns
       .map((pat) => {
         const doneCount = pat.pipes.filter((p) => this.completedPipeIndices.has(p.pipeIndex)).length;
         const isAllDone = doneCount >= pat.repeatCount && pat.repeatCount > 0;
+        const countWord = pat.repeatCount === 1 ? '1 pipe' : `${pat.repeatCount} pipes`;
+        const leftoverTxt =
+          pat.wasteMm > 0.5 ? `${formatLength(pat.wasteMm, unit)} leftover` : 'no leftover';
 
-        const recipeChips = pat.recipeSummary
-          .map((r) => {
-            const pal = getGroupPalette(r.cutGroup);
-            return `<button type="button" class="recipe-chip" data-hl-group="${r.cutGroup}" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};" title="Highlight all Group ${r.cutGroup} pipes in 3D">${r.count}× ${r.cutGroup} (${formatLength(r.lengthMm, unit, true)})</button>`;
-          })
-          .join('');
-
-        const svg = renderPipeEngineeringSvg({
-          patternId: `live-p${pat.patternNumber}`,
+        const svg = renderCutLineSvg({
           segments: pat.segments,
           stockLengthMm: stockLen,
-          sawKerfMm: kerf,
           wasteMm: pat.wasteMm,
           unit,
+          showTapeMarks: this.showTapeMarks,
           interactive: true,
         });
 
-        const pipeRows = pat.pipes
-          .map((inst) => {
-            const checked = this.completedPipeIndices.has(inst.pipeIndex);
-            const chips = inst.pieces
-              .map((pc) => {
-                const pal = getGroupPalette(pc.cutGroup);
-                return `<button type="button" class="piece-chip" data-edge-idx="${pc.edgeIndex}" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};" title="${pc.edgeId}: ${formatLength(pc.lengthMm, unit)}">${pc.cutGroup}: ${pc.connectsLabel}</button>`;
-              })
-              .join('');
-            return `<div class="pipe-inst-row ${checked ? 'done' : ''}">
-              <input type="checkbox" class="pipe-done-chk" data-pipe-idx="${inst.pipeIndex}" ${checked ? 'checked' : ''} aria-label="Mark Pipe #${inst.pipeIndex} cut" />
-              <span class="pipe-inst-num">Pipe #${inst.pipeIndex}</span>
-              <div class="pipe-inst-pieces">${chips}</div>
-            </div>`;
-          })
-          .join('');
-
-        const firstNum = pat.pipes[0]?.pipeIndex ?? 1;
-        const lastNum = pat.pipes[pat.pipes.length - 1]?.pipeIndex ?? firstNum;
-        const rangeLbl =
-          pat.repeatCount === 1
-            ? `Pipe #${firstNum}`
-            : `Pipes #${firstNum}–#${lastNum} (${pat.repeatCount} pipes)`;
-
-        return `<article class="pattern-plate ${isAllDone ? 'plate-done' : ''}">
-          <div class="pattern-plate-hdr">
-            <div class="pattern-title-wrap">
-              <span class="pattern-code">PATTERN ${pat.patternNumber}</span>
-              <span class="pattern-repeat-badge">× ${pat.repeatCount} ${pat.repeatCount === 1 ? 'pipe' : 'pipes'}</span>
-              <div class="pattern-recipe-chips">${recipeChips}</div>
+        return `<div class="cut-guide-row ${isAllDone ? 'row-done' : ''}">
+          <div class="cut-guide-hdr">
+            <div class="cut-guide-title">
+              <strong>Do this on ${countWord}</strong>
+              <span class="cut-guide-leftover">${leftoverTxt}</span>
             </div>
 
-            <div class="pattern-counter" title="Track how many stock pipes of this pattern you have cut">
+            <div class="pattern-counter" title="Track pipes cut">
               <button type="button" class="counter-btn" data-pat-dec="${pat.patternNumber}" ${doneCount <= 0 ? 'disabled' : ''} aria-label="Decrease cut count">−</button>
-              <span class="counter-val">${doneCount} / ${pat.repeatCount} cut</span>
+              <span class="counter-val">${doneCount} / ${pat.repeatCount}</span>
               <button type="button" class="counter-btn" data-pat-inc="${pat.patternNumber}" ${doneCount >= pat.repeatCount ? 'disabled' : ''} aria-label="Mark one pipe cut">+</button>
             </div>
           </div>
 
-          <div class="pattern-svg-wrap">${svg}</div>
-
-          <details class="pattern-pipes-details">
-            <summary>
-              <span>▸ Individual pipes &amp; Sharpie connector labels — ${rangeLbl}</span>
-              <span class="mono">${pat.yieldPct.toFixed(1)}% used</span>
-            </summary>
-            <div class="pipe-instance-list">${pipeRows}</div>
-          </details>
-        </article>`;
+          <div class="cut-line-svg-wrap">${svg}</div>
+        </div>`;
       })
       .join('');
 
-    // Wire interactive pattern controls: recipe chips, SVG segments, counters, checkboxes, piece chips
-    stockList.querySelectorAll<HTMLElement>('[data-hl-group]').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.toggleCutGroupHighlight(el.dataset.hlGroup!);
-      });
-    });
-    stockList.querySelectorAll<SVGElement>('.svg-cut-seg').forEach((seg) => {
+    // Clicking any cut segment on the dimension line highlights that length on the 3D frame
+    stockList.querySelectorAll<SVGElement>('.cut-line-seg').forEach((seg) => {
       seg.addEventListener('click', () => {
         const grp = seg.getAttribute('data-cut-group');
         if (grp) this.toggleCutGroupHighlight(grp);
@@ -2068,24 +2073,10 @@ class StrutHubApp {
         }
       });
     });
-    stockList.querySelectorAll<HTMLInputElement>('.pipe-done-chk').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        const idx = parseInt(chk.dataset.pipeIdx!, 10);
-        if (chk.checked) this.completedPipeIndices.add(idx);
-        else this.completedPipeIndices.delete(idx);
-        this.renderCutListAndStock();
-      });
-    });
-    stockList.querySelectorAll<HTMLButtonElement>('.piece-chip').forEach((chip) => {
-      chip.addEventListener('click', () => {
-        const idx = parseInt(chip.dataset.edgeIdx ?? '-1', 10);
-        if (idx >= 0) this.selectEdge(idx);
-      });
-    });
 
-    // 3. Stop-Block Cut List tab: Interactive Batch Cards
+    // 3. All Pieces tab: Length-First Summary Cards
     document.getElementById('groups-meta')!.textContent =
-      `${frame.cut_groups.length} saw stop${frame.cut_groups.length > 1 ? 's' : ''}`;
+      `${frame.cut_groups.length} ${frame.cut_groups.length === 1 ? 'length' : 'lengths'}`;
 
     const stopGrid = document.getElementById('stop-block-grid')!;
     stopGrid.innerHTML = frame.cut_groups
@@ -2094,17 +2085,13 @@ class StrutHubApp {
         const isActive = this.activeCutGroupFilter === g.group_id;
         return `<div class="stop-block-card ${isActive ? 'highlighted' : ''}" data-stop-group="${g.group_id}" style="border-left-color:${pal.stroke};">
           <div class="stop-block-top">
-            <div class="stop-block-id">
-              <span class="stop-grp-letter" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};">${g.group_id}</span>
-              <div>
-                <div class="stop-len-val">${formatLength(g.nominal_length_mm, unit)}</div>
-                <div class="stop-qty-val">Cut <strong>${g.count} pipes</strong></div>
-              </div>
+            <div>
+              <div class="stop-len-val">${formatLength(g.nominal_length_mm, unit)}</div>
+              <div class="stop-qty-val"><strong>${g.count} pieces</strong></div>
             </div>
           </div>
           <div class="stop-block-foot">
-            <span>${isActive ? 'Showing in 3D · Click to reset' : 'Click to highlight in 3D'}</span>
-            <span class="mono">${Math.round((g.count / Math.max(1, frame.edges.length)) * 100)}%</span>
+            <span>${isActive ? 'Highlighted in 3D · Click to clear' : 'Click to show on 3D model'}</span>
           </div>
         </div>`;
       })
@@ -2116,14 +2103,14 @@ class StrutHubApp {
       });
     });
 
-    // 4. Filter Pills + Sharpie Labeling & Assembly Table
+    // 4. Filter Pills (by actual length!) + Assembly Order Table
     const filterWrap = document.getElementById('cut-filter-pills')!;
     filterWrap.innerHTML =
       `<button type="button" class="filter-pill ${this.activeCutGroupFilter === null ? 'active' : ''}" data-filter-grp="">All (${frame.edges.length})</button>` +
       frame.cut_groups
         .map(
           (g) =>
-            `<button type="button" class="filter-pill ${this.activeCutGroupFilter === g.group_id ? 'active' : ''}" data-filter-grp="${g.group_id}">Group ${g.group_id} (${g.count})</button>`,
+            `<button type="button" class="filter-pill ${this.activeCutGroupFilter === g.group_id ? 'active' : ''}" data-filter-grp="${g.group_id}">${formatLength(g.nominal_length_mm, unit)} (${g.count})</button>`,
         )
         .join('');
 
@@ -2153,10 +2140,9 @@ class StrutHubApp {
         const toStr = `${e.to_connector_id}.${e.to_branch}`;
         return `<tr class="clickable ${done ? 'cut-done' : ''}" data-edge-idx="${e.index}">
           <td><input type="checkbox" class="edge-done-chk" data-edge-id="${e.id}" ${done ? 'checked' : ''} aria-label="Mark ${e.id} cut" /></td>
-          <td class="mono"><strong>#${e.assembly_step}</strong> <span style="color:var(--ink-muted)">${e.id}</span></td>
-          <td><span class="group-badge" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};">${e.cut_group}</span></td>
-          <td class="mono"><strong>${formatLength(e.cut_length_mm, unit)}</strong></td>
-          <td class="mono"><strong>${fromStr} ↔ ${toStr}</strong></td>
+          <td class="mono"><strong>#${e.assembly_step}</strong></td>
+          <td class="mono"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pal.stroke};margin-right:7px;"></span><strong>${formatLength(e.cut_length_mm, unit)}</strong></td>
+          <td class="mono">${fromStr} ↔ ${toStr}</td>
         </tr>`;
       })
       .join('');
