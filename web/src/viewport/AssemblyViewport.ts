@@ -57,6 +57,8 @@ export class AssemblyViewport {
   private currentFrame: SolvedFrame | null = null;
   private selectedConnectorIdx = 0;
   private selectedEdgeIdx: number | null = null;
+  private highlightedEdges: Set<number> | null = null;
+  private highlightedEdgeColor = COLOR_STRUT_SELECTED;
   private assemblyStepFilter: number | null = null; // null = show full frame
 
   private showGhostMesh = true;
@@ -841,6 +843,16 @@ export class AssemblyViewport {
   setSelection(connectorIdx: number, edgeIdx: number | null): void {
     this.selectedConnectorIdx = connectorIdx;
     this.selectedEdgeIdx = edgeIdx;
+    this.highlightedEdges = null;
+    this.applyHighlightColors();
+  }
+
+  setHighlightedEdges(edgeIndices: number[] | null, colorHex = COLOR_STRUT_SELECTED): void {
+    this.highlightedEdges = edgeIndices && edgeIndices.length > 0 ? new Set(edgeIndices) : null;
+    this.highlightedEdgeColor = colorHex;
+    if (this.highlightedEdges) {
+      this.selectedEdgeIdx = null;
+    }
     this.applyHighlightColors();
   }
 
@@ -903,6 +915,7 @@ export class AssemblyViewport {
 
     const selectedEdge =
       this.selectedEdgeIdx !== null ? this.currentFrame.edges[this.selectedEdgeIdx] : null;
+    const hasGroupHighlight = this.highlightedEdges !== null && this.highlightedEdges.size > 0;
 
     this.strutMeshes.forEach((mesh, idx) => {
       const edge = this.currentFrame!.edges[idx];
@@ -925,6 +938,21 @@ export class AssemblyViewport {
           mat.color.setHex(0xb8b4ab);
           mat.transparent = true;
           mat.opacity = 0.14;
+          mat.depthWrite = false;
+        }
+        return;
+      }
+
+      if (hasGroupHighlight) {
+        if (this.highlightedEdges!.has(idx)) {
+          mat.color.setHex(this.highlightedEdgeColor);
+          mat.opacity = 1.0;
+          mat.transparent = false;
+          mat.depthWrite = true;
+        } else {
+          mat.color.setHex(0xc5c1b8);
+          mat.opacity = 0.28;
+          mat.transparent = true;
           mat.depthWrite = false;
         }
         return;

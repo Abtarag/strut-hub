@@ -6,6 +6,15 @@ import {
   type GeneratedPlate,
   type PlateItemSpec,
 } from './threemf';
+import {
+  buildShopCutPatterns,
+  formatLength,
+  formatStockLength,
+  formatTotalLength,
+  getGroupPalette,
+  renderPipeEngineeringSvg,
+  type UnitMode,
+} from './cutDrawings';
 
 export function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -276,39 +285,73 @@ export function openPrintableGuide(
   modelName: string,
   frame: SolvedFrame,
   params: FrameParams,
+  unit: UnitMode = 'mm',
 ): void {
   const win = window.open('', '_blank');
   if (!win) return;
 
-  const groupRows = frame.cut_groups
-    .map(
-      (g) => `<tr>
-        <td><strong>${g.group_id}</strong></td>
-        <td class="mono">${g.nominal_length_mm.toFixed(1)} mm</td>
-        <td class="mono">${g.count}</td>
-        <td class="mono small">${g.edge_ids.join(', ')}</td>
-      </tr>`,
-    )
+  const patterns = buildShopCutPatterns(frame, params.stock_length_mm, params.saw_kerf_mm);
+  const totalRawMm = frame.stock_plan.length * params.stock_length_mm;
+  const yieldPct =
+    totalRawMm > 0 ? Math.min(100, (frame.summary.total_cut_length_mm / totalRawMm) * 100) : 100;
+  const today = new Date().toISOString().slice(0, 10);
+
+  const [dx, dy, dz] = frame.summary.physical_size_mm;
+  const physDimStr =
+    unit === 'mm'
+      ? `${dx.toFixed(0)} × ${dy.toFixed(0)} × ${dz.toFixed(0)} mm`
+      : `${(dx / 25.4).toFixed(1)}" × ${(dy / 25.4).toFixed(1)}" × ${(dz / 25.4).toFixed(1)}"`;
+
+  const stopBlockCards = frame.cut_groups
+    .map((g) => {
+      const pal = getGroupPalette(g.group_id);
+      return `<div class="stop-card" style="border-left:4px solid ${pal.stroke};">
+        <div class="stop-left">
+          <span class="grp-tag" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};">${g.group_id}</span>
+          <div>
+            <div class="stop-len mono">${formatLength(g.nominal_length_mm, unit)}</div>
+            <div class="muted">${g.count} pipes needed</div>
+          </div>
+        </div>
+        <div class="stop-check mono">☐ Done</div>
+      </div>`;
+    })
     .join('');
 
-  const templateSection = params.template_mode
-    ? `<h2>Symmetric Template Print Quantities (${frame.template_groups.length} Unique Templates)</h2>
-       <table><thead><tr><th>Template</th><th>Branches</th><th>Qty to Print</th><th>Model Locations</th></tr></thead><tbody>
-       ${frame.template_groups
-         .map(
-           (g) => `<tr>
-             <td class="mono"><strong>${g.template_id}</strong></td>
-             <td class="mono">${g.degree}-way</td>
-             <td class="mono"><strong>&times;${g.count}</strong></td>
-             <td class="mono small">${g.member_ids.join(', ')}</td>
-           </tr>`,
-         )
-         .join('')}
-       </tbody></table>`
-    : '';
+  const patternDrawings = patterns
+    .map((pat) => {
+      const svg = renderPipeEngineeringSvg({
+        patternId: `print-p${pat.patternNumber}`,
+        segments: pat.segments,
+        stockLengthMm: params.stock_length_mm,
+        sawKerfMm: params.saw_kerf_mm,
+        wasteMm: pat.wasteMm,
+        unit,
+        interactive: false,
+      });
+      const recipeText = pat.recipeSummary
+        .map((r) => `${r.count}× ${r.cutGroup} (${formatLength(r.lengthMm, unit, true)})`)
+        .join('  +  ');
+      const boxes = Array.from({ length: pat.repeatCount }, (_, i) => `<span>☐ #${pat.pipes[i].pipeIndex}</span>`).join('');
+      return `<div class="drawing-plate">
+        <div class="plate-hdr">
+          <div class="plate-title">
+            <strong>PATTERN ${pat.patternNumber}</strong>
+            <span class="repeat-pill">CUT × ${pat.repeatCount} ${pat.repeatCount === 1 ? 'PIPE' : 'PIPES'}</span>
+            <span class="mono recipe">${recipeText}</span>
+          </div>
+          <div class="mono muted">${pat.yieldPct.toFixed(1)}% yield · ${formatLength(pat.wasteMm, unit)} offcut</div>
+        </div>
+        <div class="plate-svg">${svg}</div>
+        <div class="plate-checks mono">${boxes}</div>
+      </div>`;
+    })
+    .join('');
 
-  const edgeRows = frame.edges
+  const sortedEdges = [...frame.edges].sort((a, b) => a.assembly_step - b.assembly_step);
+  const edgeRows = sortedEdges
     .map((e) => {
+      const pal = getGroupPalette(e.cut_group);
       const fromTxt = params.template_mode
         ? `${e.from_connector_id} (${e.from_print_id}).${e.from_branch}`
         : `${e.from_connector_id}.${e.from_branch}`;
@@ -316,79 +359,93 @@ export function openPrintableGuide(
         ? `${e.to_connector_id} (${e.to_print_id}).${e.to_branch}`
         : `${e.to_connector_id}.${e.to_branch}`;
       return `<tr>
-        <td class="mono"><strong>${e.id}</strong></td>
-        <td class="mono">${e.cut_group}</td>
-        <td class="mono"><strong>${e.cut_length_mm.toFixed(1)} mm</strong></td>
-        <td class="mono">${fromTxt} &harr; ${toTxt}</td>
-        <td class="mono small">${e.from_offset_mm.toFixed(1)} / ${e.to_offset_mm.toFixed(1)} mm</td>
+        <td class="mono" style="width:28px;">☐</td>
+        <td class="mono"><strong>#${e.assembly_step}</strong></td>
+        <td><span class="grp-mini" style="background:${pal.fill};color:${pal.text};border-color:${pal.stroke};">${e.cut_group}</span></td>
+        <td class="mono"><strong>${formatLength(e.cut_length_mm, unit)}</strong></td>
+        <td class="mono"><strong>${fromTxt} ↔ ${toTxt}</strong></td>
+        <td class="mono small">${e.id}</td>
       </tr>`;
     })
     .join('');
-
-  const pipeBars = frame.stock_plan
-    .map((p) => {
-      const segs = p.cuts_mm
-        .map((len, idx) => {
-          const pct = Math.max(2, (len / params.stock_length_mm) * 100);
-          return `<div class="seg" style="width:${pct.toFixed(2)}%" title="${p.edge_ids[idx]}: ${len} mm">${p.edge_ids[idx]} (${len})</div>`;
-        })
-        .join('');
-      return `<div class="pipe-row">
-        <div class="pipe-lbl">Pipe #${p.pipe_index} <span class="muted">(${p.used_mm} / ${params.stock_length_mm} mm, waste ${p.waste_mm} mm)</span></div>
-        <div class="pipe-track">${segs}</div>
-      </div>`;
-    })
-    .join('');
-
-  const ribSummary =
-    params.crush_rib_count > 0
-      ? `${params.crush_rib_count} ribs (${params.crush_rib_height_mm} mm)`
-      : 'Smooth bore';
 
   win.document.write(`<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>StrutHub Fabrication Guide — ${modelName}</title>
+  <title>StrutHub Fabrication Drawing — ${modelName}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1a1b1e; max-width: 960px; margin: 28px auto; padding: 0 20px; }
-    h1 { font-size: 22px; margin: 0 0 6px; }
-    h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.06em; margin: 24px 0 10px; border-bottom: 1.5px solid #1a1b1e; padding-bottom: 4px; }
-    .meta { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; background: #f4f3ef; padding: 12px; border-radius: 6px; font-size: 13px; margin: 14px 0; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .small { font-size: 11px; color: #555; }
-    .muted { color: #666; font-size: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e2dfd7; }
-    th { background: #faf9f6; font-weight: 600; }
-    .pipe-row { margin-bottom: 10px; }
-    .pipe-lbl { font-size: 12px; font-weight: 600; margin-bottom: 3px; }
-    .pipe-track { display: flex; gap: 2px; background: #e8e6df; height: 22px; border-radius: 3px; overflow: hidden; padding: 2px; }
-    .seg { background: #26619c; color: #fff; font-size: 10px; font-family: monospace; display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap; border-radius: 2px; }
-    @media print { button { display: none; } body { margin: 0; } }
+    * { box-sizing: border-box; }
+    body { font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #181a1f; max-width: 980px; margin: 20px auto; padding: 0 20px 40px; background: #fff; }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .muted { color: #5c626d; font-size: 12px; }
+    .small { font-size: 11px; color: #6c727d; }
+
+    /* Engineering Title Block */
+    .title-block { border: 2px solid #181a1f; margin-bottom: 20px; }
+    .tb-top { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1.5px solid #181a1f; background: #f8f7f3; }
+    .tb-top h1 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+    .tb-sub { font-size: 11.5px; color: #565c66; margin-top: 2px; }
+    .tb-grid { display: grid; grid-template-columns: repeat(5, 1fr); }
+    .tb-cell { padding: 8px 12px; border-right: 1px solid #c9c5bc; font-size: 12px; }
+    .tb-cell:last-child { border-right: none; }
+    .tb-k { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; color: #6b707a; font-weight: 600; margin-bottom: 3px; }
+    .tb-v { font-weight: 600; color: #181a1f; }
+
+    h2 { font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.08em; margin: 24px 0 10px; padding-bottom: 5px; border-bottom: 1.5px solid #181a1f; display: flex; justify-content: space-between; }
+
+    .stop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-bottom: 18px; }
+    .stop-card { border: 1px solid #d5d2c9; border-radius: 6px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; background: #fcfbf9; }
+    .stop-left { display: flex; align-items: center; gap: 10px; }
+    .stop-len { font-size: 15px; font-weight: 700; }
+    .stop-check { font-size: 12px; color: #565c66; }
+
+    .grp-tag { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px; border: 1.5px solid; font-family: monospace; font-weight: 700; font-size: 14px; }
+    .grp-mini { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 4px; border: 1px solid; font-family: monospace; font-weight: 700; font-size: 11px; }
+
+    .drawing-plate { border: 1px solid #c9c5bc; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; background: #fff; break-inside: avoid; }
+    .plate-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    .plate-title { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .repeat-pill { background: #181a1f; color: #fff; font-family: monospace; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 4px; }
+    .recipe { font-size: 12px; color: #444952; }
+    .plate-checks { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed #dcd9d0; font-size: 11.5px; color: #4a4f59; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e4e1d9; }
+    th { background: #f6f4ef; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: #565c66; }
+    .print-btn { padding: 8px 14px; background: #d4551f; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12.5px; }
+    @media print { .print-btn { display: none; } body { margin: 0; max-width: none; } }
   </style>
 </head>
 <body>
-  <div style="display:flex;justify-content:space-between;align-items:center;">
-    <div>
-      <h1>StrutHub Fabrication &amp; Cut Guide — ${modelName}</h1>
-      <div class="muted">Branch 1 on every connector is engraved <strong>${params.template_mode ? 'T#-1' : 'C#-1'}</strong>; remaining branches are engraved <strong>2, 3, 4...</strong></div>
+  <div class="title-block">
+    <div class="tb-top">
+      <div>
+        <h1>STRUTHUB FABRICATION &amp; CUTTING DRAWING — ${modelName}</h1>
+        <div class="tb-sub">Branch 1 on every 3D-printed connector is engraved <strong>${params.template_mode ? 'T#-1' : 'C#-1'}</strong>; remaining sockets are numbered <strong>2, 3, 4…</strong></div>
+      </div>
+      <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
     </div>
-    <button onclick="window.print()" style="padding:8px 14px;background:#d4551f;color:#fff;border:none;border-radius:5px;cursor:pointer;font-weight:600;">Print / Save PDF</button>
+    <div class="tb-grid">
+      <div class="tb-cell"><div class="tb-k">Finished Size</div><div class="tb-v mono">${physDimStr}</div></div>
+      <div class="tb-cell"><div class="tb-k">Buy Stock Pipes</div><div class="tb-v mono">${frame.stock_plan.length} × ${formatStockLength(params.stock_length_mm, unit)}</div></div>
+      <div class="tb-cell"><div class="tb-k">Total Cut / Yield</div><div class="tb-v mono">${formatTotalLength(frame.summary.total_cut_length_mm, unit)} (${yieldPct.toFixed(1)}%)</div></div>
+      <div class="tb-cell"><div class="tb-k">Tube / Style</div><div class="tb-v">${params.pipe_od_mm} mm ${params.tube_profile} · ${params.joint_style === 'male_plug' ? 'Male' : 'Female'}</div></div>
+      <div class="tb-cell"><div class="tb-k">Units / Date</div><div class="tb-v mono">${unit === 'in' ? 'Inches (1/16")' : 'Millimeters'} · ${today}</div></div>
+    </div>
   </div>
-  <div class="meta">
-    <div><strong>Finished Size</strong><br/>${frame.summary.physical_size_mm.join(' × ')} mm</div>
-    <div><strong>Tube OD / Ribs</strong><br/>${params.pipe_od_mm} mm (+${params.fit_clearance_mm}) · ${ribSummary}</div>
-    <div><strong>Parts</strong><br/>${frame.summary.connector_count} hubs (${frame.summary.unique_template_count} unique) / ${frame.summary.edge_count} struts</div>
-    <div><strong>Raw Stock (${params.stock_length_mm} mm)</strong><br/>${frame.summary.stock_pipes_needed} pipes (${(frame.summary.total_cut_length_mm / 1000).toFixed(2)} m cut)</div>
-  </div>
-  ${templateSection}
-  <h2>Grouped Cut Summary</h2>
-  <table><thead><tr><th>Group</th><th>Nominal Cut</th><th>Qty</th><th>Edges</th></tr></thead><tbody>${groupRows}</tbody></table>
-  <h2>1D Stock Pipe Cutting Plan (Kerf ${params.saw_kerf_mm} mm)</h2>
-  ${pipeBars}
-  <h2>Full Assembly Wiring Table</h2>
-  <table><thead><tr><th>Edge</th><th>Grp</th><th>Cut Length</th><th>Connects</th><th>Hub Offsets (A/B)</th></tr></thead><tbody>${edgeRows}</tbody></table>
+
+  <h2><span>1. Stop-Block Batch Cut Schedule</span><span class="mono muted">${frame.cut_groups.length} saw stops · ${frame.edges.length} pipes total</span></h2>
+  <div class="stop-grid">${stopBlockCards}</div>
+
+  <h2><span>2. Stock Pipe Cutting Drawings (Tape Marks From Left End)</span><span class="mono muted">${patterns.length} repeatable pattern${patterns.length > 1 ? 's' : ''} · kerf ${formatLength(params.saw_kerf_mm, unit)}</span></h2>
+  ${patternDrawings}
+
+  <h2><span>3. Sharpie Labeling &amp; Bottom-Up Assembly Checklist</span><span class="mono muted">${frame.edges.length} pipes · ${frame.connectors.length} connectors</span></h2>
+  <table>
+    <thead><tr><th></th><th>Step</th><th>Grp</th><th>Cut Length</th><th>Write on Pipe (Connects)</th><th>ID</th></tr></thead>
+    <tbody>${edgeRows}</tbody>
+  </table>
 </body>
 </html>`);
   win.document.close();
