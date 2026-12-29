@@ -15,7 +15,7 @@ import type {
   TubeProfile,
 } from './types';
 import { WasmWorkerPool } from './workers/workerPool';
-import { AssemblyViewport } from './viewport/AssemblyViewport';
+import { AssemblyViewport, type ScaleRefKind } from './viewport/AssemblyViewport';
 import { ConnectorViewport } from './viewport/ConnectorViewport';
 import {
   buildCutListCsv,
@@ -103,6 +103,7 @@ class StrutHubApp {
 
     const uploadSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
     const chevDownSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg>`;
+    const expandSvg = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="10 2 14 2 14 6"/><polyline points="6 14 2 14 2 10"/><line x1="14" y1="2" x2="9.5" y2="6.5"/><line x1="2" y1="14" x2="6.5" y2="9.5"/></svg>`;
     const helpDot = (tip: string) =>
       `<button type="button" class="help-dot" data-help="${tip.replace(/"/g, '&quot;')}" aria-label="More info">?</button>`;
 
@@ -179,8 +180,8 @@ class StrutHubApp {
             Drag to orbit · Drop an .STL or .OBJ anywhere to start
           </div>
 
-          <!-- DESIGN FLOATING PANEL -->
-          <aside class="floating-panel" id="panel-design" aria-label="Frame Design Controls">
+          <!-- DESIGN FLOATING PANEL (MODEL & PIPE STOCK) -->
+          <aside class="floating-panel" id="panel-design" aria-label="Model and Pipe Controls">
             <div class="panel-block">
               <div class="block-head">
                 <h2 class="block-title">Model</h2>
@@ -216,19 +217,6 @@ class StrutHubApp {
 
               <div class="field">
                 <div class="field-row">
-                  <label class="label-with-help">
-                    Connector Style
-                    ${helpDot('Female Socket wraps around the outside of any pipe or wooden dowel. Male Plug inserts inside hollow tubing for a flush look.')}
-                  </label>
-                </div>
-                <div class="seg-control" id="seg-joint-style" role="group" aria-label="Connector Style">
-                  <button type="button" class="seg-btn active" data-val="female_socket">Female Socket</button>
-                  <button type="button" class="seg-btn" data-val="male_plug">Male Plug</button>
-                </div>
-              </div>
-
-              <div class="field">
-                <div class="field-row">
                   <label>Tube Shape</label>
                 </div>
                 <div class="seg-control" id="seg-profile" role="group" aria-label="Tube Shape">
@@ -237,102 +225,14 @@ class StrutHubApp {
                 </div>
               </div>
 
-              <div class="field field-grid">
-                <div>
-                  <div class="field-row">
-                    <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
-                  </div>
-                  <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
-                </div>
-                <div>
-                  <div class="field-row">
-                    <label for="in-clear">Clearance</label>
-                    <button type="button" class="guide-link" id="btn-clearance-guide">Guide</button>
-                  </div>
-                  <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
-                </div>
-              </div>
-
-              <div class="field" id="row-pipe-id" style="display:none;">
+              <div class="field">
                 <div class="field-row">
-                  <label for="in-id" id="lbl-id" class="label-with-help">
-                    Inner Dia (mm)
-                    ${helpDot('Inside opening of your hollow tube. Male plug pegs are sized to Inner Diameter minus Fit Clearance.')}
-                  </label>
+                  <label for="in-od" id="lbl-od">Outer Dia (mm)</label>
                 </div>
-                <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
+                <input id="in-od" class="input-num" type="number" step="0.1" min="4" max="80" value="21.34" />
               </div>
 
               <div id="basic-error-banner" class="hidden"></div>
-            </div>
-
-            <!-- EXPERT ONLY: Connector Geometry & Print Settings -->
-            <div class="panel-block expert-only">
-              <div class="block-head">
-                <h2 class="block-title">Connector &amp; Print</h2>
-              </div>
-
-              <div class="field field-grid">
-                <div>
-                  <div class="field-row">
-                    <label for="in-ribs" class="label-with-help">
-                      Grip Ribs
-                      ${helpDot('Thin internal ridges that flex when pushing pipes in, removing wobble even if pipe diameters vary slightly.')}
-                    </label>
-                  </div>
-                  <select id="in-ribs" class="input-select">
-                    <option value="0">Off</option>
-                    <option value="4" selected>4 Ribs</option>
-                    <option value="6">6 Ribs</option>
-                    <option value="8">8 Ribs</option>
-                  </select>
-                </div>
-                <div>
-                  <div class="field-row"><label for="in-rib-h">Rib H (mm)</label></div>
-                  <input id="in-rib-h" class="input-num" type="number" step="0.05" min="0.15" max="0.85" value="0.35" />
-                </div>
-              </div>
-
-              <div class="field field-grid">
-                <div>
-                  <div class="field-row"><label for="in-wall">Wall (mm)</label></div>
-                  <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
-                </div>
-                <div>
-                  <div class="field-row"><label for="in-engage">Depth (mm)</label></div>
-                  <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
-                </div>
-              </div>
-
-              <div class="field field-grid">
-                <div>
-                  <div class="field-row"><label for="in-fillet">Fillet (mm)</label></div>
-                  <input id="in-fillet" class="input-num" type="number" step="0.5" min="0" max="16" value="6.5" />
-                </div>
-                <div>
-                  <div class="field-row"><label for="in-fastener">Bolt Hole (mm)</label></div>
-                  <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
-                </div>
-              </div>
-
-              <div class="field">
-                <div class="field-row"><label for="in-quality">STL Resolution</label></div>
-                <select id="in-quality" class="input-select">
-                  <option value="0" selected>Auto (Adaptive)</option>
-                  <option value="0.7">Draft (Fast)</option>
-                  <option value="0.5">Standard (0.5 mm)</option>
-                  <option value="0.38">Fine (0.38 mm)</option>
-                </select>
-              </div>
-
-              <div class="field" style="margin-top:10px;">
-                <label class="check-row"><input id="in-labels" type="checkbox" checked /> Engrave hub &amp; branch IDs</label>
-                <label class="check-row"><input id="in-b1ring" type="checkbox" checked /> Branch-1 tactile collar ring</label>
-                <label class="check-row"><input id="in-flatbase" type="checkbox" checked /> Flat bottom for support-free printing</label>
-                <label class="check-row"><input id="in-closing-sockets" type="checkbox" /> Slotted closing sockets (drop-in pipes)</label>
-                <label class="check-row"><input id="in-merge-bridges" type="checkbox" /> Merge ultra-short edges into bridge hubs</label>
-                <label class="check-row"><input id="in-template-mode" type="checkbox" /> Group identical hubs into reusable templates</label>
-              </div>
             </div>
 
             <!-- EXPERT ONLY: Diagnostics & Stability -->
@@ -401,50 +301,7 @@ class StrutHubApp {
             </div>
           </aside>
 
-          <!-- FLOATING HUB 3D PREVIEW CARD (BOTTOM-RIGHT IN DESIGN MODE) -->
-          <div class="hub-card" id="hub-card" aria-label="Selected Connector Preview">
-            <div class="hub-viewer-wrap">
-              <div class="hub-canvas" id="connector-canvas"></div>
-              <div class="hub-viewer-actions">
-                <button type="button" class="hub-viewer-chip expert-only-inline" id="btn-toggle-wire">Wire</button>
-                <button type="button" class="hub-viewer-chip" id="btn-expand-inspector">Expand</button>
-                <button type="button" class="hub-viewer-chip" id="btn-collapse-hub" title="Minimize preview">—</button>
-              </div>
-              <div class="hub-loading" id="inspector-loading">
-                <div class="spinner"></div>
-                <span>Generating…</span>
-              </div>
-            </div>
-
-            <div class="hub-controls-bar">
-              <button type="button" class="btn btn-sm btn-icon" id="btn-prev-conn" aria-label="Previous hub">◀</button>
-              <select id="connector-select" class="input-select" aria-label="Select Hub"></select>
-              <button type="button" class="btn btn-sm btn-icon" id="btn-next-conn" aria-label="Next hub">▶</button>
-              <button type="button" class="btn btn-sm btn-primary" id="btn-download-single-stl">STL</button>
-              <button type="button" class="btn btn-sm expert-only-inline" id="btn-download-single-3mf">3MF</button>
-            </div>
-
-            <div class="hub-meta-bar">
-              <span id="hub-size-txt">—</span>
-              <span id="hub-sub-txt">Click any hub</span>
-            </div>
-
-            <div class="hub-expert-details expert-only" id="hub-expert-details">
-              <table class="data-table" style="margin-bottom:0;font-size:11px;">
-                <thead>
-                  <tr>
-                    <th style="padding:4px 5px;">ID</th>
-                    <th style="padding:4px 5px;">To</th>
-                    <th style="padding:4px 5px;">Stop</th>
-                    <th style="padding:4px 5px;">Cut</th>
-                  </tr>
-                </thead>
-                <tbody id="branch-tbody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- BOTTOM-CENTER MINIMAL VIEW DOCK -->
+          <!-- BOTTOM-CENTER MINIMAL VIEW DOCK WITH SCALE REFERENCE SWITCHER -->
           <div class="viewport-bottom-dock" id="viewport-bottom-dock">
             <div class="assembly-scrubber hidden" id="assembly-scrubber">
               <button type="button" class="btn btn-sm" id="btn-step-play">▶ Play</button>
@@ -458,6 +315,31 @@ class StrutHubApp {
             <div class="view-pill-bar">
               <button type="button" class="view-chip active" id="tog-ghost" title="Show translucent original shape">Ghost</button>
               <button type="button" class="view-chip active" id="tog-labels" title="Show hub IDs on the 3D frame">Labels</button>
+
+              <div class="scale-menu-wrap">
+                <button type="button" class="view-chip active" id="btn-scale-menu" aria-haspopup="true" aria-expanded="false" title="Show a real-world object beside the model for scale">
+                  <span id="scale-menu-label">Scale: Human</span>
+                  ${chevDownSvg}
+                </button>
+                <div class="scale-popover" id="scale-popover" role="menu">
+                  <button type="button" class="scale-option" data-scale-ref="none" role="menuitem">
+                    <span>Off</span><small>Hidden</small>
+                  </button>
+                  <button type="button" class="scale-option active" data-scale-ref="human" role="menuitem">
+                    <span>Human Figure</span><small>1.75 m</small>
+                  </button>
+                  <button type="button" class="scale-option" data-scale-ref="chair" role="menuitem">
+                    <span>Dining Chair</span><small>0.84 m</small>
+                  </button>
+                  <button type="button" class="scale-option" data-scale-ref="desk" role="menuitem">
+                    <span>Work Table</span><small>0.75 m</small>
+                  </button>
+                  <button type="button" class="scale-option" data-scale-ref="can" role="menuitem">
+                    <span>Soda Can</span><small>122 mm</small>
+                  </button>
+                </div>
+              </div>
+
               <button type="button" class="view-chip" id="tog-build-order" title="Step through rigid bottom-up assembly">Build Order</button>
               <button type="button" class="view-chip expert-only-inline" id="tog-xray" title="Make pipes translucent">X-Ray</button>
               <button type="button" class="view-chip expert-only-inline" id="tog-stability" title="Show center of mass &amp; support footprint">Stability</button>
@@ -465,6 +347,164 @@ class StrutHubApp {
             </div>
           </div>
         </section>
+
+        <!-- RIGHT QUARTER-SCREEN DOCKED CONNECTOR PANEL (DESIGN MODE) -->
+        <aside class="connector-dock" id="connector-dock" aria-label="Selected Connector Preview and Settings">
+          <div class="hub-viewer-wrap" id="hub-viewer-slot">
+            <div class="hub-canvas" id="connector-canvas"></div>
+            <div class="hub-viewer-actions">
+              <button type="button" class="hub-viewer-chip expert-only-inline" id="btn-toggle-wire">Wire</button>
+              <button type="button" class="hub-viewer-chip" id="btn-open-stl-modal" title="Inspect connector in a larger modal view">
+                ${expandSvg}
+                <span>Full View</span>
+              </button>
+            </div>
+            <div class="hub-loading" id="inspector-loading">
+              <div class="spinner"></div>
+              <span>Generating…</span>
+            </div>
+          </div>
+
+          <div class="hub-controls-bar">
+            <button type="button" class="btn btn-sm btn-icon" id="btn-prev-conn" aria-label="Previous hub">◀</button>
+            <select id="connector-select" class="input-select" aria-label="Select Hub"></select>
+            <button type="button" class="btn btn-sm btn-icon" id="btn-next-conn" aria-label="Next hub">▶</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-download-single-stl">STL</button>
+            <button type="button" class="btn btn-sm expert-only-inline" id="btn-download-single-3mf">3MF</button>
+          </div>
+
+          <div class="hub-meta-bar">
+            <span id="hub-size-txt">—</span>
+            <span id="hub-sub-txt">Click any hub</span>
+          </div>
+
+          <!-- CONNECTOR PARAMETERS RIGHT UNDERNEATH THE 3D PREVIEW -->
+          <div class="panel-block">
+            <div class="block-head">
+              <h2 class="block-title">Connector Settings</h2>
+            </div>
+
+            <div class="field">
+              <div class="field-row">
+                <label class="label-with-help">
+                  Connector Style
+                  ${helpDot('Female Socket wraps around the outside of any pipe or wooden dowel. Male Plug inserts inside hollow tubing for a flush look.')}
+                </label>
+              </div>
+              <div class="seg-control" id="seg-joint-style" role="group" aria-label="Connector Style">
+                <button type="button" class="seg-btn active" data-val="female_socket">Female Socket</button>
+                <button type="button" class="seg-btn" data-val="male_plug">Male Plug</button>
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <div class="field-row">
+                  <label for="in-clear">Clearance</label>
+                  <button type="button" class="guide-link" id="btn-clearance-guide">Guide</button>
+                </div>
+                <input id="in-clear" class="input-num" type="number" step="0.05" min="-0.2" max="2.0" value="0.30" />
+              </div>
+
+              <div id="row-pipe-id" style="display:none;">
+                <div class="field-row">
+                  <label for="in-id" id="lbl-id" class="label-with-help">
+                    Inner Dia (mm)
+                    ${helpDot('Inside opening of your hollow tube. Male plug pegs are sized to Inner Diameter minus Fit Clearance.')}
+                  </label>
+                </div>
+                <input id="in-id" class="input-num" type="number" step="0.1" min="3" max="75" value="15.80" />
+              </div>
+            </div>
+          </div>
+
+          <!-- EXPERT ONLY: Detailed Connector & Print Settings -->
+          <div class="panel-block expert-only">
+            <div class="block-head">
+              <h2 class="block-title">Print &amp; Geometry</h2>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <div class="field-row">
+                  <label for="in-ribs" class="label-with-help">
+                    Grip Ribs
+                    ${helpDot('Thin internal ridges that flex when pushing pipes in, removing wobble even if pipe diameters vary slightly.')}
+                  </label>
+                </div>
+                <select id="in-ribs" class="input-select">
+                  <option value="0">Off</option>
+                  <option value="4" selected>4 Ribs</option>
+                  <option value="6">6 Ribs</option>
+                  <option value="8">8 Ribs</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-row"><label for="in-rib-h">Rib H (mm)</label></div>
+                <input id="in-rib-h" class="input-num" type="number" step="0.05" min="0.15" max="0.85" value="0.35" />
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <div class="field-row"><label for="in-wall">Wall (mm)</label></div>
+                <input id="in-wall" class="input-num" type="number" step="0.2" min="1.6" max="12" value="3.2" />
+              </div>
+              <div>
+                <div class="field-row"><label for="in-engage">Depth (mm)</label></div>
+                <input id="in-engage" class="input-num" type="number" step="1" min="8" max="80" value="26" />
+              </div>
+            </div>
+
+            <div class="field field-grid">
+              <div>
+                <div class="field-row"><label for="in-fillet">Fillet (mm)</label></div>
+                <input id="in-fillet" class="input-num" type="number" step="0.5" min="0" max="16" value="6.5" />
+              </div>
+              <div>
+                <div class="field-row"><label for="in-fastener">Bolt Hole (mm)</label></div>
+                <input id="in-fastener" class="input-num" type="number" step="0.5" min="0" max="10" value="0" />
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-row"><label for="in-quality">STL Resolution</label></div>
+              <select id="in-quality" class="input-select">
+                <option value="0" selected>Auto (Adaptive)</option>
+                <option value="0.7">Draft (Fast)</option>
+                <option value="0.5">Standard (0.5 mm)</option>
+                <option value="0.38">Fine (0.38 mm)</option>
+              </select>
+            </div>
+
+            <div class="field" style="margin-top:10px;">
+              <label class="check-row"><input id="in-labels" type="checkbox" checked /> Engrave hub &amp; branch IDs</label>
+              <label class="check-row"><input id="in-b1ring" type="checkbox" checked /> Branch-1 tactile collar ring</label>
+              <label class="check-row"><input id="in-flatbase" type="checkbox" checked /> Flat bottom for support-free printing</label>
+              <label class="check-row"><input id="in-closing-sockets" type="checkbox" /> Slotted closing sockets (drop-in pipes)</label>
+              <label class="check-row"><input id="in-merge-bridges" type="checkbox" /> Merge ultra-short edges into bridge hubs</label>
+              <label class="check-row"><input id="in-template-mode" type="checkbox" /> Group identical hubs into reusable templates</label>
+            </div>
+          </div>
+
+          <!-- EXPERT ONLY: Branch Engraving Table -->
+          <div class="hub-expert-details expert-only" id="hub-expert-details">
+            <div class="block-head" style="margin-bottom:6px;">
+              <h2 class="block-title">Branch Engravings</h2>
+            </div>
+            <table class="data-table" style="margin-bottom:0;font-size:11px;">
+              <thead>
+                <tr>
+                  <th style="padding:4px 5px;">ID</th>
+                  <th style="padding:4px 5px;">To</th>
+                  <th style="padding:4px 5px;">Stop</th>
+                  <th style="padding:4px 5px;">Cut</th>
+                </tr>
+              </thead>
+              <tbody id="branch-tbody"></tbody>
+            </table>
+          </div>
+        </aside>
 
         <!-- CUT & EXPORT WORKSPACE SHEET -->
         <section class="export-sheet" id="export-sheet" aria-label="Cut List and Exports">
@@ -656,6 +696,26 @@ class StrutHubApp {
         </div>
       </div>
 
+      <!-- Unmistakable Full-View Connector STL Modal Overlay -->
+      <div class="stl-modal-backdrop" id="stl-modal" role="dialog" aria-modal="true" aria-labelledby="stl-modal-title">
+        <div class="stl-modal-card">
+          <div class="stl-modal-header">
+            <div class="stl-modal-title-group">
+              <h3 id="stl-modal-title">Connector C1 (3-way)</h3>
+              <span id="stl-modal-dims">—</span>
+            </div>
+            <div class="stl-modal-actions">
+              <button type="button" class="btn btn-sm" id="btn-modal-wire">Wireframe</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-modal-stl">Download STL</button>
+              <button type="button" class="btn btn-sm btn-dark" id="btn-close-stl-modal">✕ Close</button>
+            </div>
+          </div>
+          <div class="stl-modal-body" id="stl-modal-canvas-slot">
+            <div class="stl-modal-hint">Drag to orbit · Scroll to zoom · Click outside or press Esc to close</div>
+          </div>
+        </div>
+      </div>
+
       <!-- Floating Tooltip Popover -->
       <div class="help-popover" id="help-popover" role="tooltip"></div>
 
@@ -709,7 +769,6 @@ class StrutHubApp {
     if (this.whisperDismissed) return;
     this.whisperDismissed = true;
     document.getElementById('canvas-whisper')?.classList.add('hidden');
-    this.assemblyView.setAutoRotate(false);
   }
 
   private setWorkspaceMode(mode: WorkspaceMode): void {
@@ -723,12 +782,12 @@ class StrutHubApp {
 
     const panelDesign = document.getElementById('panel-design')!;
     const panelEdit = document.getElementById('panel-edit')!;
-    const hubCard = document.getElementById('hub-card')!;
+    const connectorDock = document.getElementById('connector-dock')!;
     const exportSheet = document.getElementById('export-sheet')!;
 
     panelDesign.classList.toggle('hidden', mode !== 'design');
     panelEdit.classList.toggle('hidden', mode !== 'edit');
-    hubCard.classList.toggle('hidden', mode !== 'design');
+    connectorDock.classList.toggle('hidden', mode !== 'design');
     exportSheet.classList.toggle('visible', mode === 'export');
 
     // Automatically activate Edit Hubs interaction when in Edit Model tab
@@ -737,7 +796,7 @@ class StrutHubApp {
       this.setEditMode(shouldEdit);
     }
 
-    // Re-fit camera subtly when switching into/out of split Cut & Export sheet
+    // Re-fit camera smoothly when switching workspace layouts
     requestAnimationFrame(() => {
       this.assemblyView.fitCamera();
     });
@@ -932,18 +991,74 @@ class StrutHubApp {
       void this.previewFitGauge();
     });
 
-    // Escape closes modals / expanded hub preview / export menu
+    // Scale Reference Object Switcher in Bottom View Dock
+    const btnScaleMenu = document.getElementById('btn-scale-menu')!;
+    const scalePopover = document.getElementById('scale-popover')!;
+    const scaleLabel = document.getElementById('scale-menu-label')!;
+    const scaleDisplayNames: Record<ScaleRefKind, string> = {
+      none: 'Scale',
+      human: 'Scale: Human',
+      chair: 'Scale: Chair',
+      desk: 'Scale: Desk',
+      can: 'Scale: Can',
+    };
+    const closeScaleMenu = () => {
+      scalePopover.classList.remove('open');
+      btnScaleMenu.setAttribute('aria-expanded', 'false');
+    };
+    btnScaleMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const open = scalePopover.classList.toggle('open');
+      btnScaleMenu.setAttribute('aria-expanded', String(open));
+    });
+    window.addEventListener('click', (e) => {
+      if (!scalePopover.contains(e.target as Node) && !btnScaleMenu.contains(e.target as Node)) {
+        closeScaleMenu();
+      }
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-scale-ref]').forEach((opt) => {
+      opt.addEventListener('click', () => {
+        const kind = opt.dataset.scaleRef as ScaleRefKind;
+        this.assemblyView.setScaleRef(kind);
+        scaleLabel.textContent = scaleDisplayNames[kind];
+        btnScaleMenu.classList.toggle('active', kind !== 'none');
+        document.querySelectorAll<HTMLButtonElement>('[data-scale-ref]').forEach((b) => {
+          b.classList.toggle('active', b === opt);
+        });
+        closeScaleMenu();
+      });
+    });
+
+    // Full-View STL Modal Overlay helpers (reparents #connector-canvas cleanly with zero flicker)
+    const stlModal = document.getElementById('stl-modal')!;
+    const modalSlot = document.getElementById('stl-modal-canvas-slot')!;
+    const dockSlot = document.getElementById('hub-viewer-slot')!;
+    const connCanvas = document.getElementById('connector-canvas')!;
+    const closeStlModal = () => {
+      if (!stlModal.classList.contains('visible')) return;
+      stlModal.classList.remove('visible');
+      dockSlot.insertBefore(connCanvas, dockSlot.firstChild);
+    };
+    const openStlModal = () => {
+      this.syncStlModalHeader();
+      modalSlot.insertBefore(connCanvas, modalSlot.firstChild);
+      stlModal.classList.add('visible');
+    };
+    document.getElementById('btn-open-stl-modal')!.addEventListener('click', openStlModal);
+    document.getElementById('btn-close-stl-modal')!.addEventListener('click', closeStlModal);
+    stlModal.addEventListener('click', (e) => {
+      if (e.target === stlModal) closeStlModal();
+    });
+
+    // Escape closes modals & menus cleanly
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       closeExportMenu();
-      if (clearanceModal.classList.contains('visible')) {
+      closeScaleMenu();
+      if (stlModal.classList.contains('visible')) {
+        closeStlModal();
+      } else if (clearanceModal.classList.contains('visible')) {
         closeClearance();
-      } else {
-        const hubCard = document.getElementById('hub-card')!;
-        if (hubCard.classList.contains('expanded')) {
-          hubCard.classList.remove('expanded');
-          document.getElementById('btn-expand-inspector')!.textContent = 'Expand';
-        }
       }
     });
 
@@ -1209,34 +1324,24 @@ class StrutHubApp {
 
     let wire = false;
     const btnWire = document.getElementById('btn-toggle-wire')!;
-    btnWire.addEventListener('click', () => {
+    const btnModalWire = document.getElementById('btn-modal-wire')!;
+    const toggleWire = () => {
       wire = !wire;
       btnWire.textContent = wire ? 'Solid' : 'Wire';
+      btnModalWire.textContent = wire ? 'Solid' : 'Wireframe';
       this.connectorView.setWireframe(wire);
-    });
+    };
+    btnWire.addEventListener('click', toggleWire);
+    btnModalWire.addEventListener('click', toggleWire);
 
-    const hubCard = document.getElementById('hub-card')!;
-    const btnExpand = document.getElementById('btn-expand-inspector')!;
-    btnExpand.addEventListener('click', () => {
-      hubCard.classList.remove('collapsed');
-      document.getElementById('btn-collapse-hub')!.textContent = '—';
-      const isExp = hubCard.classList.toggle('expanded');
-      btnExpand.textContent = isExp ? 'Close' : 'Expand';
-    });
-
-    const btnCollapse = document.getElementById('btn-collapse-hub')!;
-    btnCollapse.addEventListener('click', () => {
-      hubCard.classList.remove('expanded');
-      btnExpand.textContent = 'Expand';
-      const isCol = hubCard.classList.toggle('collapsed');
-      btnCollapse.textContent = isCol ? '+' : '—';
-    });
-
-    document.getElementById('btn-download-single-stl')!.addEventListener('click', () => {
+    const downloadCurrentStl = () => {
       if (this.currentInspectorStl) {
         downloadStl(this.currentInspectorStl, this.currentInspectorFilename);
       }
-    });
+    };
+    document.getElementById('btn-download-single-stl')!.addEventListener('click', downloadCurrentStl);
+    document.getElementById('btn-modal-stl')!.addEventListener('click', downloadCurrentStl);
+
     document.getElementById('btn-download-single-3mf')!.addEventListener('click', () => {
       if (this.currentInspectorStl) {
         const mfName = this.currentInspectorFilename.replace(/\.stl$/i, '.3mf');
@@ -1613,6 +1718,7 @@ class StrutHubApp {
       const [x, y, z] = this.lastStlInfo.sizeMm;
       sizeEl.textContent = `Fit Strip · ${x.toFixed(0)}×${y.toFixed(0)}×${z.toFixed(0)} mm`;
       subEl.textContent = '5 clearances';
+      this.syncStlModalHeader();
       return;
     }
     if (!this.frame || !this.lastStlInfo) return;
@@ -1622,6 +1728,22 @@ class StrutHubApp {
     subEl.textContent = this.expertMode
       ? `${conn.template_id} ×${conn.template_count} · ${(this.lastStlInfo.tris / 1000).toFixed(0)}k tris`
       : `${conn.branches.length} pipes`;
+    this.syncStlModalHeader();
+  }
+
+  private syncStlModalHeader(): void {
+    const titleEl = document.getElementById('stl-modal-title');
+    const dimsEl = document.getElementById('stl-modal-dims');
+    if (!titleEl || !dimsEl) return;
+    titleEl.textContent = this.showingFitGauge
+      ? this.currentInspectorName
+      : `Connector ${this.currentInspectorName}`;
+    if (this.lastStlInfo) {
+      const [x, y, z] = this.lastStlInfo.sizeMm;
+      dimsEl.textContent = `${x.toFixed(0)} × ${y.toFixed(0)} × ${z.toFixed(0)} mm`;
+    } else {
+      dimsEl.textContent = '—';
+    }
   }
 
   private selectConnector(idx: number): void {
@@ -1722,9 +1844,6 @@ class StrutHubApp {
 
   private async previewFitGauge(): Promise<void> {
     this.setWorkspaceMode('design');
-    const hubCard = document.getElementById('hub-card')!;
-    hubCard.classList.remove('collapsed');
-    document.getElementById('btn-collapse-hub')!.textContent = '—';
 
     this.showingFitGauge = true;
     const token = ++this.inspectorGenToken;

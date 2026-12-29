@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { FrameParams, PreparedGraph, SolvedFrame } from '../types';
 
+export type ScaleRefKind = 'none' | 'human' | 'chair' | 'desk' | 'can';
+
 export interface AssemblySelectionCallbacks {
   onSelectConnector: (connectorIdx: number) => void;
   onSelectEdge: (edgeIdx: number) => void;
@@ -38,6 +40,7 @@ export class AssemblyViewport {
   private labelGroup = new THREE.Group();
   private stabilityGroup = new THREE.Group();
   private removedGroup = new THREE.Group();
+  private scaleRefGroup = new THREE.Group();
   private gridHelper: THREE.GridHelper | null = null;
 
   private strutMeshes: THREE.Mesh[] = [];
@@ -61,6 +64,7 @@ export class AssemblyViewport {
   private showXray = false;
   private showStability = false;
   private editMode = false;
+  private scaleRefKind: ScaleRefKind = 'human';
 
   constructor(container: HTMLElement, callbacks: AssemblySelectionCallbacks) {
     this.container = container;
@@ -85,8 +89,6 @@ export class AssemblyViewport {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.maxDistance = 25000;
-    this.controls.autoRotate = true;
-    this.controls.autoRotateSpeed = 0.85;
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d3c8, 1.05);
     this.scene.add(hemi);
@@ -103,6 +105,7 @@ export class AssemblyViewport {
     this.scene.add(this.stabilityGroup);
     this.scene.add(this.rootGroup);
     this.scene.add(this.removedGroup);
+    this.scene.add(this.scaleRefGroup);
     this.scene.add(this.labelGroup);
 
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
@@ -112,10 +115,6 @@ export class AssemblyViewport {
     this.resizeObserver.observe(container);
 
     this.animate();
-  }
-
-  setAutoRotate(enabled: boolean): void {
-    this.controls.autoRotate = enabled;
   }
 
   private resize(): void {
@@ -133,7 +132,6 @@ export class AssemblyViewport {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
-    this.controls.autoRotate = false;
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
   };
 
@@ -198,6 +196,11 @@ export class AssemblyViewport {
   setAssemblyStep(step: number | null): void {
     this.assemblyStepFilter = step;
     this.applyHighlightColors();
+  }
+
+  setScaleRef(kind: ScaleRefKind): void {
+    this.scaleRefKind = kind;
+    this.rebuildScaleReference();
   }
 
   updateFrame(
@@ -447,10 +450,327 @@ export class AssemblyViewport {
     this.labelGroup.visible = this.showLabels;
     this.selectedConnectorIdx = Math.min(this.selectedConnectorIdx, Math.max(0, frame.connectors.length - 1));
     this.applyHighlightColors();
+    this.rebuildScaleReference();
 
     if (refitCamera) {
       this.fitCamera();
     }
+  }
+
+  private disposeGroupChildren(group: THREE.Group): void {
+    while (group.children.length > 0) {
+      const obj = group.children.pop()!;
+      obj.traverse((child) => {
+        if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
+          child.geometry.dispose();
+          if (Array.isArray(child.material)) {
+            child.material.forEach((m) => m.dispose());
+          } else {
+            child.material.dispose();
+          }
+        } else if (child instanceof THREE.Sprite) {
+          child.material.map?.dispose();
+          child.material.dispose();
+        }
+      });
+    }
+  }
+
+  private rebuildScaleReference(): void {
+    this.disposeGroupChildren(this.scaleRefGroup);
+    if (this.scaleRefKind === 'none') return;
+
+    const frameBox = new THREE.Box3().setFromObject(this.rootGroup);
+    if (frameBox.isEmpty()) return;
+
+    const modelGrp = new THREE.Group();
+    let refHalfW = 220;
+    let refHeight = 1750;
+    let tagLabel = '1.75 m';
+
+    if (this.scaleRefKind === 'human') {
+      this.buildHumanFigure(modelGrp);
+      refHalfW = 230;
+      refHeight = 1750;
+      tagLabel = '1.75 m';
+    } else if (this.scaleRefKind === 'chair') {
+      this.buildChairModel(modelGrp);
+      refHalfW = 240;
+      refHeight = 840;
+      tagLabel = '0.84 m';
+    } else if (this.scaleRefKind === 'desk') {
+      this.buildDeskModel(modelGrp);
+      refHalfW = 600;
+      refHeight = 750;
+      tagLabel = '0.75 m';
+    } else if (this.scaleRefKind === 'can') {
+      this.buildSodaCanModel(modelGrp);
+      refHalfW = 40;
+      refHeight = 122;
+      tagLabel = '122 mm';
+    }
+
+    const frameSize = frameBox.getSize(new THREE.Vector3());
+    const gap = Math.max(220, Math.min(460, Math.max(frameSize.x, frameSize.z) * 0.21));
+    const px = frameBox.max.x + gap + refHalfW;
+    const pz = frameBox.min.z + frameSize.z * 0.5;
+    modelGrp.position.set(px, 0, pz);
+
+    // Subtle grounded floor shadow disc beneath the reference object
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(refHalfW * 1.05, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x181a1f,
+        transparent: true,
+        opacity: 0.08,
+        depthWrite: false,
+      }),
+    );
+    disc.rotation.x = -Math.PI / 2;
+    disc.position.y = 0.8;
+    modelGrp.add(disc);
+
+    // Crisp subtle vertical architectural height indicator + label tag
+    const tickX = refHalfW + Math.max(30, refHeight * 0.055);
+    const tickCap = Math.max(18, refHeight * 0.025);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0x7c7870,
+      transparent: true,
+      opacity: 0.65,
+    });
+    const tickPts = [
+      new THREE.Vector3(tickX - tickCap, 2, 0),
+      new THREE.Vector3(tickX + tickCap, 2, 0),
+      new THREE.Vector3(tickX, 2, 0),
+      new THREE.Vector3(tickX, refHeight, 0),
+      new THREE.Vector3(tickX - tickCap, refHeight, 0),
+      new THREE.Vector3(tickX + tickCap, refHeight, 0),
+    ];
+    modelGrp.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(tickPts), lineMat));
+
+    const tag = this.createScaleTagSprite(tagLabel);
+    const tagH = Math.max(52, Math.min(180, refHeight * 0.125));
+    tag.scale.set(tagH * 2.1, tagH, 1);
+    tag.position.set(tickX + tagH * 1.15, refHeight * 0.54, 0);
+    modelGrp.add(tag);
+
+    this.scaleRefGroup.add(modelGrp);
+  }
+
+  private buildHumanFigure(parent: THREE.Group): void {
+    // Sculptural matte architectural mannequin (exact 1750 mm / 5'9" tall, standing on y = 0)
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0x9c988f,
+      roughness: 0.72,
+      metalness: 0.04,
+    });
+    const jointMat = new THREE.MeshStandardMaterial({
+      color: 0x858178,
+      roughness: 0.76,
+      metalness: 0.05,
+    });
+
+    const addPart = (
+      geo: THREE.BufferGeometry,
+      x: number,
+      y: number,
+      z: number,
+      mat: THREE.Material = bodyMat,
+      rx = 0,
+      rz = 0,
+      sx = 1,
+      sy = 1,
+      sz = 1,
+    ) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.rotation.set(rx, 0, rz);
+      m.scale.set(sx, sy, sz);
+      parent.add(m);
+    };
+
+    // Feet & shoes (y = 0..70)
+    addPart(new THREE.BoxGeometry(92, 62, 235), -98, 31, 32, jointMat);
+    addPart(new THREE.BoxGeometry(92, 62, 235), 98, 31, 32, jointMat);
+
+    // Lower legs (y = 65..465)
+    addPart(new THREE.CylinderGeometry(58, 43, 400, 14), -98, 265, 0);
+    addPart(new THREE.CylinderGeometry(58, 43, 400, 14), 98, 265, 0);
+
+    // Knees (y = 465)
+    addPart(new THREE.SphereGeometry(56, 12, 10), -98, 465, 4, jointMat);
+    addPart(new THREE.SphereGeometry(56, 12, 10), 98, 465, 4, jointMat);
+
+    // Upper legs (y = 465..885)
+    addPart(new THREE.CylinderGeometry(76, 56, 420, 14), -94, 675, 0);
+    addPart(new THREE.CylinderGeometry(76, 56, 420, 14), 94, 675, 0);
+
+    // Pelvis / Hips (y = 860..1010)
+    addPart(new THREE.CylinderGeometry(142, 152, 155, 16), 0, 938, 0, bodyMat, 0, 0, 1.08, 1, 0.7);
+
+    // Torso / Chest (y = 1005..1435)
+    addPart(new THREE.CylinderGeometry(182, 136, 430, 18), 0, 1220, 0, bodyMat, 0, 0, 1.08, 1, 0.66);
+
+    // Shoulders
+    addPart(new THREE.SphereGeometry(62, 12, 10), -204, 1390, 0, jointMat);
+    addPart(new THREE.SphereGeometry(62, 12, 10), 204, 1390, 0, jointMat);
+
+    // Upper arms (relaxed slight outward angle)
+    addPart(new THREE.CylinderGeometry(48, 40, 315, 12), -226, 1235, 0, bodyMat, 0, -0.11);
+    addPart(new THREE.CylinderGeometry(48, 40, 315, 12), 226, 1235, 0, bodyMat, 0, 0.11);
+
+    // Forearms & hands
+    addPart(new THREE.CylinderGeometry(38, 30, 295, 12), -254, 945, 12, bodyMat, 0.08, -0.06);
+    addPart(new THREE.CylinderGeometry(38, 30, 295, 12), 254, 945, 12, bodyMat, 0.08, 0.06);
+    addPart(new THREE.SphereGeometry(34, 10, 10), -262, 785, 22, jointMat, 0, 0, 0.85, 1.35, 0.75);
+    addPart(new THREE.SphereGeometry(34, 10, 10), 262, 785, 22, jointMat, 0, 0, 0.85, 1.35, 0.75);
+
+    // Neck (y = 1430..1520)
+    addPart(new THREE.CylinderGeometry(50, 56, 95, 14), 0, 1475, 0, jointMat);
+
+    // Sculpted ovoid head (y = 1520..1750 -> crown precisely at 1750 mm)
+    addPart(new THREE.SphereGeometry(102, 18, 16), 0, 1635, 6, bodyMat, 0, 0, 0.88, 1.13, 0.96);
+  }
+
+  private buildChairModel(parent: THREE.Group): void {
+    // Architectural dining chair: 450x450 mm seat at y = 450 mm, backrest to y = 840 mm
+    const woodMat = new THREE.MeshStandardMaterial({
+      color: 0xa49b8c,
+      roughness: 0.68,
+      metalness: 0.03,
+    });
+    const darkMat = new THREE.MeshStandardMaterial({
+      color: 0x7c766b,
+      roughness: 0.72,
+      metalness: 0.05,
+    });
+
+    // Seat
+    const seat = new THREE.Mesh(new THREE.BoxGeometry(450, 26, 440), woodMat);
+    seat.position.set(0, 445, 0);
+    parent.add(seat);
+
+    // 4 tapered legs
+    const legGeo = new THREE.CylinderGeometry(18, 13, 445, 12);
+    const offsets: [number, number][] = [
+      [-190, -185],
+      [190, -185],
+      [-190, 185],
+      [190, 185],
+    ];
+    for (const [lx, lz] of offsets) {
+      const leg = new THREE.Mesh(legGeo, darkMat);
+      leg.position.set(lx, 222.5, lz);
+      parent.add(leg);
+    }
+
+    // Backrest uprights + curved top rail reaching 840 mm
+    for (const bx of [-190, 190]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(16, 18, 395, 12), darkMat);
+      post.position.set(bx, 642, -195);
+      post.rotation.x = -0.06;
+      parent.add(post);
+    }
+    const backRail = new THREE.Mesh(new THREE.BoxGeometry(420, 130, 22), woodMat);
+    backRail.position.set(0, 770, -206);
+    backRail.rotation.x = -0.06;
+    parent.add(backRail);
+  }
+
+  private buildDeskModel(parent: THREE.Group): void {
+    // Studio table / workbench: 1200 x 650 x 750 mm
+    const topMat = new THREE.MeshStandardMaterial({
+      color: 0xa69d8e,
+      roughness: 0.65,
+      metalness: 0.03,
+    });
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0x6f737a,
+      roughness: 0.55,
+      metalness: 0.2,
+    });
+
+    const top = new THREE.Mesh(new THREE.BoxGeometry(1200, 32, 650), topMat);
+    top.position.set(0, 734, 0);
+    parent.add(top);
+
+    const legGeo = new THREE.BoxGeometry(42, 718, 42);
+    for (const [lx, lz] of [
+      [-545, -275],
+      [545, -275],
+      [-545, 275],
+      [545, 275],
+    ]) {
+      const leg = new THREE.Mesh(legGeo, frameMat);
+      leg.position.set(lx, 359, lz);
+      parent.add(leg);
+    }
+
+    const stretcher = new THREE.Mesh(new THREE.BoxGeometry(1090, 24, 24), frameMat);
+    stretcher.position.set(0, 160, -275);
+    parent.add(stretcher);
+  }
+
+  private buildSodaCanModel(parent: THREE.Group): void {
+    // Standard 355 ml beverage can: 66 mm OD x 122 mm tall
+    const aluMat = new THREE.MeshStandardMaterial({
+      color: 0xbec2c7,
+      roughness: 0.32,
+      metalness: 0.65,
+    });
+    const labelMat = new THREE.MeshStandardMaterial({
+      color: 0xc25435,
+      roughness: 0.45,
+      metalness: 0.15,
+    });
+
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(33, 27, 8, 28), aluMat);
+    base.position.y = 4;
+    parent.add(base);
+
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(33, 33, 102, 28), labelMat);
+    body.position.y = 59;
+    parent.add(body);
+
+    const taper = new THREE.Mesh(new THREE.CylinderGeometry(27, 33, 10, 28), aluMat);
+    taper.position.y = 115;
+    parent.add(taper);
+
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(26.5, 1.8, 10, 28), aluMat);
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = 120.5;
+    parent.add(rim);
+  }
+
+  private createScaleTagSprite(text: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 220;
+    canvas.height = 92;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+    ctx.beginPath();
+    ctx.roundRect(10, 14, 200, 64, 16);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(24, 26, 31, 0.18)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = '#3a3e47';
+    ctx.font = '600 34px "IBM Plex Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 110, 47);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const sprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }),
+    );
+    sprite.renderOrder = 18;
+    return sprite;
   }
 
   private buildStabilityOverlay(frame: SolvedFrame, maxDim: number): void {
@@ -527,17 +847,32 @@ export class AssemblyViewport {
   fitCamera(): void {
     const box = new THREE.Box3().setFromObject(this.rootGroup);
     if (box.isEmpty()) return;
+    const frameSize = box.getSize(new THREE.Vector3());
+    const frameSpan = Math.max(frameSize.x, frameSize.y, frameSize.z, 100);
+
+    // If a scale reference is visible and within 2.4x of the frame's height/span, frame both together
+    if (this.scaleRefGroup.children.length > 0) {
+      const refBox = new THREE.Box3().setFromObject(this.scaleRefGroup);
+      if (!refBox.isEmpty()) {
+        const refSize = refBox.getSize(new THREE.Vector3());
+        const refSpan = Math.max(refSize.x, refSize.y, refSize.z);
+        if (refSpan <= frameSpan * 2.4) {
+          box.union(refBox);
+        }
+      }
+    }
+
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const radius = Math.max(size.length() * 0.5, 100);
 
     const fovRad = (this.camera.fov * Math.PI) / 180;
-    const dist = (radius / Math.sin(fovRad * 0.5)) * 1.12;
+    const dist = (radius / Math.sin(fovRad * 0.5)) * 1.1;
     this.controls.target.copy(center);
     this.camera.position.set(
-      center.x + dist * 0.68,
-      center.y + dist * 0.44,
-      center.z + dist * 0.68,
+      center.x + dist * 0.62,
+      center.y + dist * 0.42,
+      center.z + dist * 0.72,
     );
     this.camera.near = Math.max(0.5, dist * 0.002);
     this.camera.far = dist * 20;
@@ -699,30 +1034,12 @@ export class AssemblyViewport {
   }
 
   private clearSceneGroups(): void {
-    const disposeGroup = (group: THREE.Group) => {
-      while (group.children.length > 0) {
-        const obj = group.children.pop()!;
-        obj.traverse((child) => {
-          if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
-            child.geometry.dispose();
-            if (Array.isArray(child.material)) {
-              child.material.forEach((m) => m.dispose());
-            } else {
-              child.material.dispose();
-            }
-          } else if (child instanceof THREE.Sprite) {
-            child.material.map?.dispose();
-            child.material.dispose();
-          }
-        });
-      }
-    };
-
-    disposeGroup(this.rootGroup);
-    disposeGroup(this.ghostGroup);
-    disposeGroup(this.labelGroup);
-    disposeGroup(this.stabilityGroup);
-    disposeGroup(this.removedGroup);
+    this.disposeGroupChildren(this.rootGroup);
+    this.disposeGroupChildren(this.ghostGroup);
+    this.disposeGroupChildren(this.labelGroup);
+    this.disposeGroupChildren(this.stabilityGroup);
+    this.disposeGroupChildren(this.removedGroup);
+    this.disposeGroupChildren(this.scaleRefGroup);
 
     if (this.gridHelper) {
       this.scene.remove(this.gridHelper);
